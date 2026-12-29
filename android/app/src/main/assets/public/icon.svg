@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#2b2119" />
+      <stop offset="100%" stop-color="#17120e" />
+    </linearGradient>
+    <linearGradient id="sunGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffd166" />
+      <stop offset="100%" stop-color="#e07a24" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="96" fill="url(#bgGrad)" />
+  <!-- Golden Sun Glow -->
+  <circle cx="256" cy="215" r="138" fill="url(#sunGrad)" opacity="0.24" />
+  <!-- Shaniwar Wada Dilli Darwaza Battlements -->
+  <path d="M126 142 H166 V162 H198 V142 H238 V162 H274 V142 H314 V162 H346 V142 H386 V258 H126 Z" fill="#a84b31" stroke="#1a1410" stroke-width="8" stroke-linejoin="round" />
+  <!-- Open Archway -->
+  <path d="M214 258 V206 Q256 172 298 206 V258 Z" fill="#f4b400" stroke="#1a1410" stroke-width="6" />
+  <!-- Iconic Black-and-Yellow Pune Auto-Rickshaw Silhouette -->
+  <rect x="148" y="256" width="216" height="82" rx="22" fill="#f4b400" stroke="#1a1410" stroke-width="8" />
+  <path d="M164 256 L184 212 Q256 196 328 212 L348 256 Z" fill="#232528" stroke="#1a1410" stroke-width="8" />
+  <rect x="194" y="220" width="124" height="32" rx="8" fill="#8cc6e0" stroke="#1a1410" stroke-width="5" />
+  <!-- Black Lower Apron -->
+  <rect x="150" y="310" width="212" height="32" rx="10" fill="#1d2024" />
+  <!-- Headlight -->
+  <circle cx="256" cy="288" r="16" fill="#fff6d1" stroke="#1a1410" stroke-width="5" />
+  <!-- Wheels -->
+  <circle cx="184" cy="346" r="24" fill="#1a1410" stroke="#d8dde3" stroke-width="6" />
+  <circle cx="328" cy="346" r="24" fill="#1a1410" stroke="#d8dde3" stroke-width="6" />
+  <circle cx="256" cy="354" r="22" fill="#1a1410" stroke="#d8dde3" stroke-width="6" />
+  <!-- MH-12 Plate -->
+  <rect x="206" y="388" width="100" height="34" rx="8" fill="#f4b400" stroke="#1a1410" stroke-width="5" />
+  <text x="256" y="411" text-anchor="middle" fill="#1a1410" font-family="monospace" font-weight="800" font-size="20" letter-spacing="1.5">MH-12</text>
+</svg>

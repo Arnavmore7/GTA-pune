@@ -1,3 +1,5 @@
+import { PWAInstallButton } from './PWAInstallButton';
+
 interface TitleScreenProps {
   bestScore: number;
   onStart: () => void;
@@ -5,11 +7,11 @@ interface TitleScreenProps {
 
 export function TitleScreen({ bestScore, onStart }: TitleScreenProps) {
   return (
-    <div className="fixed inset-0 z-20 pointer-events-none flex flex-col justify-between p-4 sm:p-8 lg:p-10">
+    <div className="fixed inset-0 z-20 pointer-events-none flex flex-col justify-between p-3 sm:p-6 lg:p-10">
       {/* Upper-left calm negative space lockup */}
-      <div className="max-w-md pointer-events-auto max-h-[86dvh] overflow-y-auto">
+      <div className="max-w-md pointer-events-auto max-h-[92dvh] overflow-y-auto">
         <div
-          className="rounded-xl p-3.5 sm:p-5"
+          className="rounded-xl p-3 sm:p-4 lg:p-5"
           style={{
             background: 'linear-gradient(135deg, rgba(24, 18, 13, 0.88) 0%, rgba(24, 18, 13, 0.58) 100%)',
           }}
@@ -17,7 +19,7 @@ export function TitleScreen({ bestScore, onStart }: TitleScreenProps) {
           {/* Bespoke inline SVG title lockup inspired by Shaniwar Wada arch & MH-12 auto-rickshaw plate */}
           <svg
             viewBox="0 0 380 120"
-            className="w-56 sm:w-[320px] h-auto mb-2 sm:mb-3"
+            className="w-44 sm:w-56 lg:w-[300px] h-auto mb-1.5 sm:mb-2.5"
             role="img"
             aria-label="Pune Drift"
           >
@@ -60,20 +62,21 @@ export function TitleScreen({ bestScore, onStart }: TitleScreenProps) {
             <line x1="230" y1="106" x2="262" y2="106" stroke="#e07a24" strokeWidth="3.5" strokeLinecap="round" />
           </svg>
 
-          <p className="text-xs sm:text-base text-[#f3e5cc] font-medium mb-3.5 sm:mb-5 max-w-sm leading-snug">
-            Explore fifteen iconic Pune landmarks — enter Shaniwar Wada, Dagdusheth Mandir & Sinhagad Fort, sip cutting chai, and rush express rides.
+          <p className="text-xs sm:text-sm lg:text-base text-[#f3e5cc] font-medium mb-2.5 sm:mb-4 max-w-sm leading-snug">
+            Explore iconic Pune landmarks — enter Shaniwar Wada, Dagdusheth Mandir & Sinhagad Fort, visit the Airport, Zoo & Stadium, sip cutting chai, and rush express rides.
           </p>
 
-          <div className="flex flex-wrap items-center gap-3 sm:gap-4">
+          <div className="flex flex-wrap items-center gap-2.5 sm:gap-3.5">
             <button
               type="button"
               data-start="true"
               onClick={onStart}
-              className="px-6 py-2.5 sm:px-7 sm:py-3 rounded-lg bg-[#f4b400] hover:bg-[#ffc726] active:scale-[0.98] text-[#1a1410] font-display font-bold text-sm sm:text-base tracking-tight cursor-pointer transition-transform focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#fff7e6]"
+              className="px-5 py-2 sm:px-6 sm:py-2.5 lg:px-7 lg:py-3 rounded-lg bg-[#f4b400] hover:bg-[#ffc726] active:scale-[0.98] text-[#1a1410] font-display font-bold text-sm sm:text-base tracking-tight cursor-pointer transition-transform focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#fff7e6]"
               style={{ boxShadow: '0 6px 20px rgba(0, 0, 0, 0.35)' }}
             >
               Start Driving
             </button>
+            <PWAInstallButton />
             {bestScore > 0 && (
               <span className="text-xs sm:text-sm font-mono-hud text-[#f3d9a4] hud-text-shadow">
                 Best Fare ₹{bestScore}
@@ -83,8 +86,8 @@ export function TitleScreen({ bestScore, onStart }: TitleScreenProps) {
         </div>
       </div>
 
-      {/* Bottom safe-margin single flat control hint */}
-      <div className="hidden md:flex justify-center">
+      {/* Bottom safe-margin single flat control hint (desktop/tall viewports only) */}
+      <div className="hidden [@media(min-width:1024px)_and_(min-height:540px)]:flex justify-center">
         <p
           className="text-xs sm:text-sm text-[#fff6e5] font-medium tracking-wide hud-text-shadow px-4 py-1.5 rounded-md text-center"
           style={{ backgroundColor: 'rgba(26, 20, 16, 0.62)' }}

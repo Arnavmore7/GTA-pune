@@ -1,4 +1,5 @@
 import type { GameSnapshot } from '../game/state';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface StatusModalProps {
   snap: GameSnapshot;
@@ -121,6 +122,9 @@ export function StatusModal({
               </button>
             </>
           )}
+        </div>
+        <div className="mt-3 flex justify-center empty:hidden">
+          <PWAInstallButton />
         </div>
       </div>
     </div>

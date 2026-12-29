@@ -6,6 +6,8 @@ import { GameHud } from './components/GameHud';
 import { StatusModal } from './components/StatusModal';
 import { TitleScreen } from './components/TitleScreen';
 import { TouchControls } from './components/TouchControls';
+import { OfflineIndicator } from './components/OfflineIndicator';
+import { initNativeMobile, isNativeMobileApp, registerNativeBackButton } from './game/nativeMobile';
 import { LANDMARKS, SPAWN_POINT } from './game/worldData';
 
 const INITIAL_SNAPSHOT: GameSnapshot = {
@@ -60,6 +62,30 @@ export default function App() {
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isPortraitTouch, setIsPortraitTouch] = useState(false);
   const [gpsOpen, setGpsOpen] = useState(false);
+  const phaseRef = useRef(snap.phase);
+  const gpsOpenRef = useRef(gpsOpen);
+  phaseRef.current = snap.phase;
+  gpsOpenRef.current = gpsOpen;
+
+  useEffect(() => {
+    void initNativeMobile();
+    const unbindBack = registerNativeBackButton(() => {
+      if (gpsOpenRef.current) {
+        setGpsOpen(false);
+        return true;
+      }
+      if (phaseRef.current === 'playing' || phaseRef.current === 'paused') {
+        engineRef.current?.togglePause();
+        return true;
+      }
+      if (phaseRef.current === 'victory') {
+        engineRef.current?.returnToTitle();
+        return true;
+      }
+      return false;
+    });
+    return unbindBack;
+  }, []);
 
   useEffect(() => {
     const el = mountRef.current;
@@ -79,8 +105,8 @@ export default function App() {
     const checkLayout = () => {
       const hasTouch =
         window.matchMedia?.('(pointer: coarse)').matches || (navigator.maxTouchPoints ?? 0) > 0;
-      setIsPortraitTouch(hasTouch && window.innerWidth < window.innerHeight);
-      setIsFullscreen(Boolean(document.fullscreenElement));
+      setIsPortraitTouch(!isNativeMobileApp() && hasTouch && window.innerWidth < window.innerHeight);
+      setIsFullscreen(Boolean(document.fullscreenElement) || isNativeMobileApp());
     };
     checkLayout();
     window.addEventListener('resize', checkLayout);
@@ -205,6 +231,8 @@ export default function App() {
           onContinueExploring={() => engineRef.current?.continueExploring()}
         />
       )}
+
+      <OfflineIndicator />
     </main>
   );
 }

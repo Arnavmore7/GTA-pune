@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Pune Drift</string>
+    <string name="title_activity_main">Pune Drift</string>
+    <string name="package_name">com.punedrift.game</string>
+    <string name="custom_url_scheme">com.punedrift.game</string>
+</resources>

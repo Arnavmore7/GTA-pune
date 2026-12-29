@@ -7,6 +7,7 @@ import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { VignetteShader } from 'three/addons/shaders/VignetteShader.js';
 import { PuneAudio } from './audio';
+import { triggerHaptic } from './nativeMobile';
 import {
   createAgaKhanPalace,
   createAirportCart,
@@ -735,6 +736,7 @@ export class PuneGameEngine {
           saveBestScore(this.run.bestScore);
         }
         this.audio.playChaiPickup();
+        triggerHaptic('light');
         this.spawnBurst(c.x, c.baseY, c.z, 14, 0xf5b800, 6.0);
         pushToast(this.run, 'Cutting Chai Picked Up!', '+42% Boost · +₹35', 'chai', 2.0);
         this.pushSnapshot(true);
@@ -803,6 +805,7 @@ export class PuneGameEngine {
   public honk(): void {
     this.audio.unlock();
     this.audio.playHorn();
+    triggerHaptic('light');
     const hx = this.playerMode === 'walking' ? this.walker.x : this.vehicle.x;
     const hy = (this.playerMode === 'walking' ? this.walker.y : this.vehicle.y) + 1.4;
     const hz = this.playerMode === 'walking' ? this.walker.z : this.vehicle.z;
@@ -2337,6 +2340,7 @@ export class PuneGameEngine {
               saveBestScore(this.run.bestScore);
             }
             this.audio.playChaiPickup();
+            triggerHaptic('light');
             this.spawnBurst(c.x, c.baseY, c.z, 12, 0xf5b800, 5.5);
             pushToast(this.run, 'Cutting Chai!', '+42% Boost · +₹35', 'chai', 1.8);
           }
@@ -2348,6 +2352,7 @@ export class PuneGameEngine {
             if (claimLandmarkStamp(this.run, lm)) {
               saveBestScore(this.run.bestScore);
               this.audio.playLandmarkFanfare();
+              triggerHaptic('medium');
               this.trauma = Math.min(1, this.trauma + 0.28);
               this.spawnBurst(lm.x, groundHeightAt(lm.x, lm.z) + 1.5, lm.z, 26, 0xf97316, 9);
               this.spawnBurst(lm.x, groundHeightAt(lm.x, lm.z) + 1.5, lm.z, 16, 0xfde047, 7);
@@ -2376,6 +2381,7 @@ export class PuneGameEngine {
             completeActiveMission(this.run);
             saveBestScore(this.run.bestScore);
             this.audio.playRideComplete();
+            triggerHaptic('medium');
             this.spawnBurst(actorX, groundHeightAt(actorX, actorZ) + 1.4, actorZ, 22, 0xf5b800, 8);
             this.pushSnapshot(true);
           }
