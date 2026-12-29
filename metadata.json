@@ -1,0 +1,6 @@
+{
+  "name": "Pune Drift",
+  "description": "Drive an iconic black-and-yellow auto-rickshaw across a sunlit 3D open-world Pune. Explore fifteen landmarks including enterable forts, wadas, and mandirs.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
