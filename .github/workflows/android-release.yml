@@ -24,6 +24,9 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
       - name: Install dependencies & sync Capacitor Android
         run: |
           npm ci
@@ -34,13 +37,19 @@ jobs:
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug bundleRelease
+          ./gradlew assembleDebug assembleRelease bundleRelease
 
-      - name: Upload Debug APK artifact
+      - name: Upload Debug APK artifact (installable on phone)
         uses: actions/upload-artifact@v4
         with:
           name: pune-drift-debug-apk
           path: android/app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Upload Release APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pune-drift-release-apk
+          path: android/app/build/outputs/apk/release/*.apk
 
       - name: Upload Play Store Release AAB artifact
         uses: actions/upload-artifact@v4

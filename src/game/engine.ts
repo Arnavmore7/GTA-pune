@@ -7,7 +7,7 @@ import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { VignetteShader } from 'three/addons/shaders/VignetteShader.js';
 import { PuneAudio } from './audio';
-import { triggerHaptic } from './nativeMobile';
+import { isNativeMobileApp, triggerHaptic } from './nativeMobile';
 import {
   createAgaKhanPalace,
   createAirportCart,
@@ -258,6 +258,7 @@ export class PuneGameEngine {
   private camera: THREE.PerspectiveCamera;
   private textures: ProceduralTextureSet;
   private isSoftwareGl: boolean;
+  private isLowMemoryMobile: boolean;
   private audio = new PuneAudio();
 
   private sunLight!: THREE.DirectionalLight;
@@ -356,6 +357,14 @@ export class PuneGameEngine {
       }
     })();
 
+    const devMem = (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
+    const hasCoarse =
+      window.matchMedia?.('(pointer: coarse)').matches || (navigator.maxTouchPoints ?? 0) > 0;
+    this.isLowMemoryMobile =
+      isNativeMobileApp() ||
+      (typeof devMem === 'number' && devMem <= 4) ||
+      hasCoarse;
+
     this.renderer = new THREE.WebGLRenderer({
       antialias: !this.isSoftwareGl,
       powerPreference: 'high-performance',
@@ -363,9 +372,12 @@ export class PuneGameEngine {
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.03;
-    this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2));
+    const maxDpr = this.isSoftwareGl ? 1 : this.isLowMemoryMobile ? 1.25 : 2;
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, maxDpr));
     this.renderer.shadowMap.enabled = !this.isSoftwareGl;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.shadowMap.type = this.isLowMemoryMobile
+      ? THREE.PCFShadowMap
+      : THREE.PCFSoftShadowMap;
     this.renderer.setSize(container.clientWidth || window.innerWidth, container.clientHeight || window.innerHeight);
     this.renderer.domElement.style.display = 'block';
     this.renderer.domElement.style.width = '100%';
@@ -376,13 +388,16 @@ export class PuneGameEngine {
 
     this.scene = new THREE.Scene();
     const aspect = (container.clientWidth || window.innerWidth) / Math.max(1, container.clientHeight || window.innerHeight);
-    this.camera = new THREE.PerspectiveCamera(56, aspect, 0.25, 950);
+    this.camera = new THREE.PerspectiveCamera(56, aspect, 0.25, this.isLowMemoryMobile ? 680 : 950);
 
     const pmrem = new THREE.PMREMGenerator(this.renderer);
     this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
     pmrem.dispose();
 
-    this.textures = createProceduralTextures(this.renderer.capabilities.getMaxAnisotropy());
+    this.textures = createProceduralTextures(
+      this.renderer.capabilities.getMaxAnisotropy(),
+      this.isLowMemoryMobile
+    );
     // Tile grass texture & normal proportionally across expanded 1120m valley
     this.textures.grassMap.repeat.set(68, 68);
     this.textures.grassNormal.repeat.set(68, 68);
@@ -399,7 +414,7 @@ export class PuneGameEngine {
 
     this.applyTimeOfDay(this.timeOfDay);
 
-    if (!this.isSoftwareGl) {
+    if (!this.isSoftwareGl && !this.isLowMemoryMobile) {
       const w = container.clientWidth || window.innerWidth;
       const h = Math.max(1, container.clientHeight || window.innerHeight);
       this.composer = new EffectComposer(this.renderer);
@@ -911,10 +926,11 @@ export class PuneGameEngine {
     this.sunLight = new THREE.DirectionalLight(0xffd494, 2.65);
     this.sunLight.position.set(-130, 110, 120);
     this.sunLight.castShadow = !this.isSoftwareGl;
-    this.sunLight.shadow.mapSize.set(2048, 2048);
+    const shadowRes = this.isLowMemoryMobile ? 1024 : 2048;
+    this.sunLight.shadow.mapSize.set(shadowRes, shadowRes);
     this.sunLight.shadow.camera.near = 15;
     this.sunLight.shadow.camera.far = 360;
-    const d = 66;
+    const d = this.isLowMemoryMobile ? 52 : 66;
     this.sunLight.shadow.camera.left = -d;
     this.sunLight.shadow.camera.right = d;
     this.sunLight.shadow.camera.top = d;
@@ -1641,7 +1657,7 @@ export class PuneGameEngine {
     }
 
     // Warm sunlit airborne dust & pollen motes drifting smoothly through the city
-    const dustCount = 220;
+    const dustCount = this.isLowMemoryMobile ? 100 : 220;
     const dustPositions = new Float32Array(dustCount * 3);
     this.dustBasePos = new Float32Array(dustCount * 3);
     for (let i = 0; i < dustCount; i++) {
@@ -2084,9 +2100,11 @@ export class PuneGameEngine {
     const h = Math.max(1, this.container.clientHeight || window.innerHeight);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
+    const maxDpr = this.isSoftwareGl ? 1 : this.isLowMemoryMobile ? 1.25 : 2;
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, maxDpr));
     this.renderer.setSize(w, h);
     if (this.composer) {
-      this.composer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2));
+      this.composer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
       this.composer.setSize(w, h);
     }
     this.renderScene();
@@ -2806,6 +2824,10 @@ export class PuneGameEngine {
     const now = performance.now();
     const rawDt = (now - this.lastTimestamp) / 1000;
     this.lastTimestamp = now;
+    if (document.hidden) {
+      this.scheduleNextFrame(false);
+      return;
+    }
     const dt = Math.min(Math.max(rawDt, 0.001), 0.05);
 
     this.stepSimulation(dt);

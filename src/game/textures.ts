@@ -25,11 +25,15 @@ export interface ProceduralTextureSet {
   dispose: () => void;
 }
 
-function makeCanvas(size = 512): [HTMLCanvasElement, CanvasRenderingContext2D] {
+function makeCanvas(size = 512, virtualSize = size): [HTMLCanvasElement, CanvasRenderingContext2D] {
   const canvas = document.createElement('canvas');
   canvas.width = size;
   canvas.height = size;
   const ctx = canvas.getContext('2d')!;
+  if (virtualSize !== size) {
+    const s = size / virtualSize;
+    ctx.scale(s, s);
+  }
   return [canvas, ctx];
 }
 
@@ -107,13 +111,17 @@ function heightCanvasToNormalMap(
   return tex;
 }
 
-export function createProceduralTextures(maxAnisotropy: number): ProceduralTextureSet {
-  const aniso = Math.min(maxAnisotropy || 1, 8);
+export function createProceduralTextures(
+  maxAnisotropy: number,
+  lowMemoryMobile = false
+): ProceduralTextureSet {
+  const aniso = Math.min(maxAnisotropy || 1, lowMemoryMobile ? 4 : 8);
+  const texSize = lowMemoryMobile ? 256 : 512;
 
-  // 1. 512x512 Aggregate Asphalt Road Map + Bump + Tangent Normal + Micro Roughness
-  const [aCanvas, aCtx] = makeCanvas(512);
-  const [abCanvas, abCtx] = makeCanvas(512);
-  const [arCanvas, arCtx] = makeCanvas(512);
+  // 1. Aggregate Asphalt Road Map + Bump + Tangent Normal + Micro Roughness
+  const [aCanvas, aCtx] = makeCanvas(texSize, 512);
+  const [abCanvas, abCtx] = makeCanvas(texSize, 512);
+  const [arCanvas, arCtx] = makeCanvas(texSize, 512);
   const randA = pseudoNoise(101);
 
   aCtx.fillStyle = '#34383f';
@@ -181,9 +189,9 @@ export function createProceduralTextures(maxAnisotropy: number): ProceduralTextu
   asphaltRoughness.wrapS = asphaltRoughness.wrapT = THREE.RepeatWrapping;
   asphaltRoughness.anisotropy = aniso;
 
-  // 2. 512x512 Chiseled Deccan Basalt Stone + Deep Mortar Bump + Normal
-  const [bCanvas, bCtx] = makeCanvas(512);
-  const [bbCanvas, bbCtx] = makeCanvas(512);
+  // 2. Chiseled Deccan Basalt Stone + Deep Mortar Bump + Normal
+  const [bCanvas, bCtx] = makeCanvas(texSize, 512);
+  const [bbCanvas, bbCtx] = makeCanvas(texSize, 512);
   const randB = pseudoNoise(203);
   bCtx.fillStyle = '#403831';
   bCtx.fillRect(0, 0, 512, 512);
@@ -236,9 +244,9 @@ export function createProceduralTextures(maxAnisotropy: number): ProceduralTextu
 
   const basaltNormal = heightCanvasToNormalMap(bbCanvas, 2.8, aniso, 3, 1.4);
 
-  // 3. 512x512 Carved Sandstone / Warm Heritage Plaster + Normal
-  const [sCanvas, sCtx] = makeCanvas(512);
-  const [sbCanvas, sbCtx] = makeCanvas(512);
+  // 3. Carved Sandstone / Warm Heritage Plaster + Normal
+  const [sCanvas, sCtx] = makeCanvas(texSize, 512);
+  const [sbCanvas, sbCtx] = makeCanvas(texSize, 512);
   const randS = pseudoNoise(307);
   sCtx.fillStyle = '#e7d2b3';
   sCtx.fillRect(0, 0, 512, 512);
@@ -270,8 +278,8 @@ export function createProceduralTextures(maxAnisotropy: number): ProceduralTextu
   const sandstoneNormal = heightCanvasToNormalMap(sbCanvas, 1.8, aniso, 1, 1);
 
   // 4. Terracotta Kavelu Sloped Roof Tiles + Height/Normal
-  const [rCanvas, rCtx] = makeCanvas(512);
-  const [rhCanvas, rhCtx] = makeCanvas(512);
+  const [rCanvas, rCtx] = makeCanvas(texSize, 512);
+  const [rhCanvas, rhCtx] = makeCanvas(texSize, 512);
   const randR = pseudoNoise(409);
   rCtx.fillStyle = '#8b3e28';
   rCtx.fillRect(0, 0, 512, 512);
@@ -302,8 +310,8 @@ export function createProceduralTextures(maxAnisotropy: number): ProceduralTextu
   const roofTileNormal = heightCanvasToNormalMap(rhCanvas, 2.4, aniso, 1, 1);
 
   // 5. Carved Teakwood Planks + Height/Normal
-  const [wCanvas, wCtx] = makeCanvas(512);
-  const [whCanvas, whCtx] = makeCanvas(512);
+  const [wCanvas, wCtx] = makeCanvas(texSize, 512);
+  const [whCanvas, whCtx] = makeCanvas(texSize, 512);
   const randW = pseudoNoise(607);
   wCtx.fillStyle = '#4a2b18';
   wCtx.fillRect(0, 0, 512, 512);
@@ -336,8 +344,8 @@ export function createProceduralTextures(maxAnisotropy: number): ProceduralTextu
   const woodNormal = heightCanvasToNormalMap(whCanvas, 2.0, aniso, 1, 1);
 
   // 6. Shahabad Stone Courtyard Pavers + Normal
-  const [pCanvas, pCtx] = makeCanvas(512);
-  const [phCanvas, phCtx] = makeCanvas(512);
+  const [pCanvas, pCtx] = makeCanvas(texSize, 512);
+  const [phCanvas, phCtx] = makeCanvas(texSize, 512);
   const randP = pseudoNoise(709);
   pCtx.fillStyle = '#6f6558';
   pCtx.fillRect(0, 0, 512, 512);
@@ -364,8 +372,8 @@ export function createProceduralTextures(maxAnisotropy: number): ProceduralTextu
   const courtyardNormal = heightCanvasToNormalMap(phCanvas, 2.2, aniso, 4, 4);
 
   // 7. Sahyadri Deccan Earth & Grass Terrain + Normal
-  const [gCanvas, gCtx] = makeCanvas(512);
-  const [ghCanvas, ghCtx] = makeCanvas(512);
+  const [gCanvas, gCtx] = makeCanvas(texSize, 512);
+  const [ghCanvas, ghCtx] = makeCanvas(texSize, 512);
   const randG = pseudoNoise(503);
   gCtx.fillStyle = '#667e43';
   gCtx.fillRect(0, 0, 512, 512);
@@ -395,20 +403,21 @@ export function createProceduralTextures(maxAnisotropy: number): ProceduralTextu
   const grassNormal = heightCanvasToNormalMap(ghCanvas, 1.9, aniso, 68, 68);
 
   // 8. Seamless Tileable Mutha River Water Wave Height -> Normal Map
-  const [waCanvas, waCtx] = makeCanvas(256);
-  const waImg = waCtx.createImageData(256, 256);
+  const waSize = lowMemoryMobile ? 128 : 256;
+  const [waCanvas, waCtx] = makeCanvas(waSize);
+  const waImg = waCtx.createImageData(waSize, waSize);
   const waData = waImg.data;
   const tau = Math.PI * 2;
-  for (let y = 0; y < 256; y++) {
-    const ny = y / 256;
-    for (let x = 0; x < 256; x++) {
-      const nx = x / 256;
+  for (let y = 0; y < waSize; y++) {
+    const ny = y / waSize;
+    for (let x = 0; x < waSize; x++) {
+      const nx = x / waSize;
       const w1 = Math.sin(tau * (nx * 3 + ny * 2));
       const w2 = Math.cos(tau * (nx * 5 - ny * 4)) * 0.65;
       const w3 = Math.sin(tau * (nx * 8 + ny * 7 + 0.35)) * 0.35;
       const w4 = Math.cos(tau * (ny * 11 - nx * 2)) * 0.25;
       const val = Math.max(0, Math.min(255, Math.round(128 + (w1 + w2 + w3 + w4) * 46)));
-      const idx = (y * 256 + x) * 4;
+      const idx = (y * waSize + x) * 4;
       waData[idx] = val;
       waData[idx + 1] = val;
       waData[idx + 2] = val;

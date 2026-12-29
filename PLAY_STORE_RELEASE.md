@@ -1,32 +1,31 @@
-# Publishing Pune Drift to Google Play Store
+# Building the Android APK & Publishing Pune Drift on Google Play
 
-The complete native Android project (`android/`) is already configured for Google Play:
-- **Package ID**: `com.punedrift.game`
-- **Target SDK**: Android 16 (API 36, meets Google Play's API 35+ policy)
-- **Orientation & Fullscreen**: Locked to `sensorLandscape` with edge-to-edge immersive mode and custom `MH-12` launcher icons & splash screens.
-- **Native Mobile Hooks**: Hardware Back button pause/exit handling, orientation lock, status bar hiding, and tactile haptics.
+All files required to build an Android `.apk` and Play Store `.aab` are already included in this project:
 
-## Option 1: Build APK & AAB Automatically via GitHub (No Android Studio Required)
-1. Push this project to GitHub (via AI Studio's GitHub export).
-2. Open the **Actions** tab on GitHub and run **Build Android APK & Play Store AAB**.
-3. Download `pune-drift-debug-apk` to install and test directly on your Android phone, or `pune-drift-release-aab` for signing.
+- `android/` — Complete Gradle & Android Studio project (`com.punedrift.game`, Target SDK 36, landscape lock, fullscreen immersive mode, MH-12 adaptive icons & splash screens)
+- `capacitor.config.json` — Capacitor Android app configuration
+- `build-apk.sh` / `build-apk.bat` — One-command APK build scripts (macOS/Linux and Windows)
+- `android/keystore.properties.example` — Signing config template for signed Play Store releases
+- `.github/workflows/android-release.yml` — Automated GitHub Actions workflow that compiles `app-debug.apk`, `app-release.apk`, and `app-release.aab` in the cloud
 
-## Option 2: Build Signed Play Store `.aab` Locally in Android Studio
-1. Install Node.js 22+ and Android Studio.
-2. Run:
+## Option 1: Build APK Automatically on GitHub (Fastest — No Android Studio Setup)
+1. Export/push this project to your GitHub repository.
+2. Open the **Actions** tab on GitHub and wait ~3 minutes (or click **Run workflow** on **Build Android APK & Play Store AAB**).
+3. Download **`pune-drift-debug-apk`** (`app-debug.apk`) and install it directly on any Android phone.
+
+## Option 2: Build APK Locally on Your PC / Mac
+1. Install **Node.js 22+** and **Android Studio** (with Android SDK Platform 36).
+2. Download/clone this project and run:
+   - **Windows**: Double-click `build-apk.bat` (or run `npm run android:apk`)
+   - **macOS / Linux**: Run `./build-apk.sh` (or `npm run android:apk`)
+3. Your APK is created at:
+   `android/app/build/outputs/apk/debug/app-debug.apk`
+
+## Option 3: Build Signed Release `.aab` for Google Play Store
+1. Generate a signing key once:
    ```bash
-   npm install
-   npm run android:sync
-   npm run android:open
+   keytool -genkey -v -keystore android/pune-drift-release.jks -keyalg RSA -keysize 2048 -validity 10000 -alias pune-drift
    ```
-3. In Android Studio: **Build → Generate Signed Bundle / APK → Android App Bundle (`.aab`)**.
-4. Create a new upload keystore (`.jks`) and keep a safe backup of it + passwords (Google Play requires the same key for future updates).
-
-## Google Play Store Checklist (4-Month Launch Plan)
-1. **Google Play Console Account**: Register a developer account ($25 one-time fee). Personal accounts require a 14-day closed test with at least 12 testers before production access.
-2. **Data Safety & Privacy**: Pune Drift stores only local best score/progress on-device (`localStorage`) and collects no personal user data, analytics, or ads.
-3. **Store Assets**:
-   - App Icon: `public/pwa-512x512.png` (512x512 PNG)
-   - Feature Graphic: 1024x500 PNG screenshot/banner of Pune Drift
-   - Phone & Tablet Screenshots: Minimum 2 landscape screenshots (`16:9`)
-4. **Update Versions**: Before each new release, increment `versionCode` and `versionName` inside `android/app/build.gradle`.
+2. Copy `android/keystore.properties.example` to `android/keystore.properties` and enter your passwords.
+3. Run `npm run android:aab` (or open `android/` in Android Studio → **Build → Generate Signed Bundle / APK**).
+4. Upload `android/app/build/outputs/bundle/release/app-release.aab` to **Google Play Console**.
