@@ -111,6 +111,36 @@ export const VEHICLE_SPECS: Record<VehicleKind, VehicleSpec> = {
     rollFactor: 0.04,
     wheelRadius: 0.34,
   },
+  luxury_sedan: {
+    label: 'Luxury Saloon',
+    radius: 1.76,
+    maxSpeed: 39,
+    boostSpeed: 52,
+    accel: 24,
+    turnRate: 2.15,
+    rollFactor: 0.045,
+    wheelRadius: 0.36,
+  },
+  luxury_suv: {
+    label: 'Luxury SUV',
+    radius: 1.88,
+    maxSpeed: 36,
+    boostSpeed: 49,
+    accel: 22,
+    turnRate: 2.0,
+    rollFactor: 0.065,
+    wheelRadius: 0.42,
+  },
+  tractor: {
+    label: 'Swaraj Tractor',
+    radius: 1.65,
+    maxSpeed: 19,
+    boostSpeed: 28,
+    accel: 15,
+    turnRate: 2.35,
+    rollFactor: 0.055,
+    wheelRadius: 0.56,
+  },
   tempo: {
     label: 'Pickup Tempo',
     radius: 1.72,
@@ -878,7 +908,9 @@ export function stepWalker(
   }
 
   if (w.grounded && Math.abs(w.speed) > 0.25) {
-    w.stridePhase += Math.abs(w.speed) * safeDt * (w.crouching ? 1.85 : 1.45);
+    const absSpd = Math.abs(w.speed);
+    const phaseRate = w.crouching ? 2.05 : 1.02 + 1.15 / (1 + absSpd * 0.14);
+    w.stridePhase += absSpd * safeDt * phaseRate;
   }
 }
 

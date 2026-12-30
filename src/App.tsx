@@ -105,14 +105,21 @@ export default function App() {
     const checkLayout = () => {
       const hasTouch =
         window.matchMedia?.('(pointer: coarse)').matches || (navigator.maxTouchPoints ?? 0) > 0;
-      setIsPortraitTouch(!isNativeMobileApp() && hasTouch && window.innerWidth < window.innerHeight);
+      const portrait =
+        window.innerWidth < window.innerHeight && (hasTouch || window.innerWidth <= 640);
+      setIsPortraitTouch(portrait);
       setIsFullscreen(Boolean(document.fullscreenElement) || isNativeMobileApp());
+      if (portrait && phaseRef.current === 'playing') {
+        engineRef.current?.togglePause();
+      }
     };
     checkLayout();
     window.addEventListener('resize', checkLayout);
+    window.addEventListener('orientationchange', checkLayout);
     document.addEventListener('fullscreenchange', checkLayout);
     return () => {
       window.removeEventListener('resize', checkLayout);
+      window.removeEventListener('orientationchange', checkLayout);
       document.removeEventListener('fullscreenchange', checkLayout);
     };
   }, []);
@@ -154,23 +161,27 @@ export default function App() {
         className="w-full h-full"
       />
 
-      {/* Non-blocking portrait phone rotation hint */}
+      {/* Strict landscape-only blocker overlay */}
       {isPortraitTouch && (
         <div
-          className="fixed top-2 left-1/2 -translate-x-1/2 z-40 px-3.5 py-1.5 rounded-lg flex items-center gap-2 text-xs text-[#fff7e6] shadow-lg"
-          style={{
-            backgroundColor: 'rgba(26, 20, 16, 0.9)',
-            border: '1px solid rgba(244, 180, 0, 0.45)',
-          }}
+          data-testid="landscape-overlay"
+          className="fixed inset-0 z-50 flex flex-col items-center justify-center px-8 text-center bg-[#18130f]/95 backdrop-blur-md text-[#fff7e6]"
         >
-          <RotateCw className="w-3.5 h-3.5 text-[#f4b400] shrink-0" />
-          <span className="whitespace-nowrap">Rotate horizontal for wide Pune view</span>
+          <div className="mb-6 flex h-16 w-16 items-center justify-center rounded-2xl border border-[#f4b400]/50 bg-[#f4b400]/15">
+            <RotateCw className="h-8 w-8 text-[#f4b400]" />
+          </div>
+          <h2 className="text-2xl font-bold tracking-tight text-[#fff7e6]">
+            Landscape Mode Required
+          </h2>
+          <p className="mt-2 max-w-xs text-sm leading-relaxed text-[#e8d9bd]/80">
+            Pune Drift is designed for landscape play. Rotate your device horizontally to continue.
+          </p>
           <button
             type="button"
             onClick={handleToggleFullscreen}
-            className="px-2 py-0.5 rounded bg-[#f4b400] text-[#1a1410] font-bold cursor-pointer"
+            className="mt-6 px-5 py-2.5 rounded-lg bg-[#f4b400] text-[#1a1410] text-sm font-bold shadow-lg cursor-pointer active:scale-95 transition-transform"
           >
-            Landscape
+            Switch to Landscape
           </button>
         </div>
       )}

@@ -1,13 +1,8 @@
 import * as THREE from 'three';
-import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
-import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
-import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
-import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
-import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
-import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
-import { VignetteShader } from 'three/addons/shaders/VignetteShader.js';
 import { PuneAudio } from './audio';
+import { GpuParticleSystem } from './gpuParticles';
 import { isNativeMobileApp, triggerHaptic } from './nativeMobile';
+import { CinematicPostPipeline } from './postfx';
 import {
   createAgaKhanPalace,
   createAirportCart,
@@ -25,6 +20,8 @@ import {
   createHeritageSchool,
   createKatrajLake,
   createLalMahal,
+  createLuxurySedan,
+  createLuxurySuv,
   createMainBusStand,
   createOshoPavilion,
   createParvatiTemple,
@@ -43,12 +40,26 @@ import {
   createSportsCar,
   createSuperMarket,
   createSwargateDepot,
+  createTractor,
   createVishrambaugWada,
   createWadaHouse,
   createZooPark,
+  enforceVehiclePbrStandards,
   type PlayerCharacterRig,
   type PlayerVehicleRig,
 } from './models';
+import {
+  createBasaltBollardGeometry,
+  createBasaltRockGeometry,
+  createChaiKettleGeometry,
+  createCurvedShelterRoofGeometry,
+  createFlaredTreeTrunkGeometry,
+  createHeritageLampHoodGeometry,
+  createHeritageLampPostGeometry,
+  createOrganicCanopyGeometry,
+  createPlanterUrnGeometry,
+  createTreeBranchGeometry,
+} from './proceduralGeometry';
 import {
   VEHICLE_SPECS,
   createInitialVehicle,
@@ -78,7 +89,7 @@ import {
   type RunState,
   type TimeOfDay,
 } from './state';
-import { createProceduralTextures, type ProceduralTextureSet } from './textures';
+import { createMorningSkyHDRI, createProceduralTextures, type ProceduralTextureSet } from './textures';
 import {
   BRIDGES,
   CHAI_SPOTS,
@@ -113,6 +124,31 @@ const _quat = new THREE.Quaternion();
 const _scale = new THREE.Vector3();
 const _euler = new THREE.Euler();
 const _color = new THREE.Color();
+
+function getVisualRoadSurfaceY(x: number, z: number): number {
+  let y = 0;
+  for (const r of ROADS) {
+    if (r.isBridge) continue;
+    const dx = r.x2 - r.x1;
+    const dz = r.z2 - r.z1;
+    const isHorizontal = Math.abs(dx) > Math.abs(dz);
+    const halfW = r.width * 0.5;
+    if (isHorizontal) {
+      const minX = Math.min(r.x1, r.x2) - 1;
+      const maxX = Math.max(r.x1, r.x2) + 1;
+      if (x >= minX && x <= maxX && Math.abs(z - r.z1) <= halfW) {
+        y = Math.max(y, 0.08);
+      }
+    } else {
+      const minZ = Math.min(r.z1, r.z2) - 1;
+      const maxZ = Math.max(r.z1, r.z2) + 1;
+      if (z >= minZ && z <= maxZ && Math.abs(x - r.x1) <= halfW) {
+        y = Math.max(y, 0.06);
+      }
+    }
+  }
+  return y;
+}
 
 interface ParticleSlot {
   active: boolean;
@@ -183,18 +219,18 @@ const TIME_PRESETS: Record<
   }
 > = {
   morning: {
-    skyTop: '#5ca4e6',
-    skyHorizon: '#dfeaf4',
-    fog: '#d7e3ee',
-    fogNear: 185,
-    fogFar: 560,
-    sunColor: '#fff4dc',
-    sunInt: 2.35,
-    sunPos: [140, 160, 90],
-    hemiSky: '#b7dafc',
-    hemiGround: '#7a7259',
-    hemiInt: 1.05,
-    exposure: 1.05,
+    skyTop: '#4b89cf',
+    skyHorizon: '#f4cfa4',
+    fog: '#dfccb2',
+    fogNear: 175,
+    fogFar: 550,
+    sunColor: '#ffbc6b',
+    sunInt: 2.75,
+    sunPos: [165, 38, 88],
+    hemiSky: '#9ec8f5',
+    hemiGround: '#756248',
+    hemiInt: 1.0,
+    exposure: 1.02,
     lampsOn: false,
   },
   golden: {
@@ -252,18 +288,29 @@ export class PuneGameEngine {
   private onSnapshot: (snap: GameSnapshot) => void;
 
   private renderer: THREE.WebGLRenderer;
-  private composer: EffectComposer | null = null;
-  private bloomPass: UnrealBloomPass | null = null;
+  private postPipeline: CinematicPostPipeline | null = null;
+  private gpuParticles: GpuParticleSystem | null = null;
+  private roadMeshes: THREE.Object3D[] = [];
+  private roadReflectionUniforms: {
+    tReflection: { value: THREE.Texture | null };
+    uMirrorMatrix: { value: THREE.Matrix4 };
+    uRefStrength: { value: number };
+  } = {
+    tReflection: { value: null },
+    uMirrorMatrix: { value: new THREE.Matrix4() },
+    uRefStrength: { value: 0.0 },
+  };
   private scene: THREE.Scene;
   private camera: THREE.PerspectiveCamera;
   private textures: ProceduralTextureSet;
   private isSoftwareGl: boolean;
   private isLowMemoryMobile: boolean;
+  private isLowTierGpu: boolean;
   private audio = new PuneAudio();
 
   private sunLight!: THREE.DirectionalLight;
   private hemiLight!: THREE.HemisphereLight;
-  private rimLight!: THREE.DirectionalLight;
+  private rimLight?: THREE.DirectionalLight;
   private skyMat!: THREE.ShaderMaterial;
   private lampBulbMat!: THREE.MeshStandardMaterial;
   private lampPoolMat!: THREE.MeshBasicMaterial;
@@ -271,6 +318,9 @@ export class PuneGameEngine {
   private headlightSpot!: THREE.SpotLight;
   private headlightTarget!: THREE.Object3D;
   private headlightBeamGroup!: THREE.Group;
+  private brakeRoadLight?: THREE.PointLight;
+  private brakeGlowDecal!: THREE.Mesh;
+  private brakeGlowMat!: THREE.MeshBasicMaterial;
   private dustPoints: THREE.Points | null = null;
   private dustBasePos: Float32Array | null = null;
   private birds: {
@@ -284,7 +334,8 @@ export class PuneGameEngine {
     speed: number;
     phase: number;
   }[] = [];
-  private currentSunPos: [number, number, number] = [-130, 110, 120];
+  private currentSunPos: [number, number, number] = [165, 38, 88];
+  private envTex: THREE.Texture | null = null;
 
   private vehicle: VehicleState;
   private walker: WalkerState;
@@ -296,8 +347,12 @@ export class PuneGameEngine {
   private drivableVehicles: Map<VehicleKind, DrivableVehicleEntry> = new Map();
   private playerRig!: PlayerVehicleRig;
   private walkerRig!: PlayerCharacterRig;
+  private walkBlend = 0;
+  private crouchBlend = 0;
+  private lastFootHalfIndex = 0;
+  private tireSprayAccum = 0;
   private run: RunState;
-  private timeOfDay: TimeOfDay = 'golden';
+  private timeOfDay: TimeOfDay = 'morning';
   private cameraMode: CameraMode = 'chase';
   private minimapZoom: 'local' | 'full' = 'local';
   private flags: THREE.Mesh[] = [];
@@ -313,6 +368,12 @@ export class PuneGameEngine {
 
   private camPos = new THREE.Vector3(0, 14, 34);
   private camLook = new THREE.Vector3(0, 2, -6);
+  private smoothCamYaw = 0;
+  private smoothWalkYaw = 0;
+  private smoothOrbitPitch = 0.28;
+  private smoothOrbitDistScale = 1.0;
+  private smoothCamDist = 9.5;
+  private smoothDt = 1 / 60;
   private snapCamera = false;
   private orbitYawOffset = 0;
   private walkOrbitYaw = 0;
@@ -342,6 +403,7 @@ export class PuneGameEngine {
     this.walker = createInitialWalker(SPAWN_POINT.x + 2.2, SPAWN_POINT.z, SPAWN_POINT.heading);
     this.run = createRunState(loadBestScore());
 
+    let detectedGpu = '';
     this.isSoftwareGl = (() => {
       try {
         const probe = document.createElement('canvas');
@@ -349,35 +411,39 @@ export class PuneGameEngine {
         if (!gl) return true;
         const ext = gl.getExtension('WEBGL_debug_renderer_info');
         const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
-        const gpu = String(gl.getParameter(param) || '');
+        detectedGpu = String(gl.getParameter(param) || '');
         gl.getExtension('WEBGL_lose_context')?.loseContext();
-        return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
+        return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(detectedGpu);
       } catch {
         return true;
       }
     })();
 
+    this.isLowTierGpu = /PowerVR|Rogue|GE83|Mali-G31|Mali-G52|Mali-T|Adreno\s*\(TM\)\s*[345]|Adreno\s*[345]/i.test(
+      detectedGpu
+    );
     const devMem = (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
     const hasCoarse =
       window.matchMedia?.('(pointer: coarse)').matches || (navigator.maxTouchPoints ?? 0) > 0;
     this.isLowMemoryMobile =
+      this.isLowTierGpu ||
       isNativeMobileApp() ||
       (typeof devMem === 'number' && devMem <= 4) ||
       hasCoarse;
 
     this.renderer = new THREE.WebGLRenderer({
-      antialias: !this.isSoftwareGl,
+      antialias: !this.isSoftwareGl && !this.isLowMemoryMobile,
       powerPreference: 'high-performance',
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.03;
-    const maxDpr = this.isSoftwareGl ? 1 : this.isLowMemoryMobile ? 1.25 : 2;
+    // Lower internal render scale on budget mobile GPUs (Oppo A57 PowerVR GE8320) to double fillrate!
+    const maxDpr = this.isSoftwareGl ? 1 : this.isLowTierGpu ? 0.85 : this.isLowMemoryMobile ? 1.0 : 2;
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, maxDpr));
-    this.renderer.shadowMap.enabled = !this.isSoftwareGl;
-    this.renderer.shadowMap.type = this.isLowMemoryMobile
-      ? THREE.PCFShadowMap
-      : THREE.PCFSoftShadowMap;
+    // Skip expensive full-scene real-time shadow pass on PowerVR/low-tier GPUs (contact shadows stay crisp!)
+    this.renderer.shadowMap.enabled = !this.isSoftwareGl && !this.isLowTierGpu;
+    this.renderer.shadowMap.type = this.isLowMemoryMobile ? THREE.PCFShadowMap : THREE.PCFSoftShadowMap;
     this.renderer.setSize(container.clientWidth || window.innerWidth, container.clientHeight || window.innerHeight);
     this.renderer.domElement.style.display = 'block';
     this.renderer.domElement.style.width = '100%';
@@ -388,11 +454,12 @@ export class PuneGameEngine {
 
     this.scene = new THREE.Scene();
     const aspect = (container.clientWidth || window.innerWidth) / Math.max(1, container.clientHeight || window.innerHeight);
-    this.camera = new THREE.PerspectiveCamera(56, aspect, 0.25, this.isLowMemoryMobile ? 680 : 950);
+    this.camera = new THREE.PerspectiveCamera(56, aspect, 0.25, this.isLowMemoryMobile ? 480 : 950);
 
-    const pmrem = new THREE.PMREMGenerator(this.renderer);
-    this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-    pmrem.dispose();
+    // Morning Sky IBL via PMREMGenerator (strict 32-bit RGBA8 UnsignedByteType everywhere)
+    const sunInitDir = new THREE.Vector3(165, 38, 88).normalize();
+    this.envTex = createMorningSkyHDRI(this.renderer, sunInitDir, 256, 128, false);
+    this.scene.environment = this.envTex;
 
     this.textures = createProceduralTextures(
       this.renderer.capabilities.getMaxAnisotropy(),
@@ -417,18 +484,20 @@ export class PuneGameEngine {
     if (!this.isSoftwareGl && !this.isLowMemoryMobile) {
       const w = container.clientWidth || window.innerWidth;
       const h = Math.max(1, container.clientHeight || window.innerHeight);
-      this.composer = new EffectComposer(this.renderer);
-      this.composer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-      this.composer.setSize(w, h);
-      this.composer.addPass(new RenderPass(this.scene, this.camera));
-      this.bloomPass = new UnrealBloomPass(new THREE.Vector2(w, h), 0.22, 0.45, 0.88);
-      this.composer.addPass(this.bloomPass);
-      const vignettePass = new ShaderPass(VignetteShader);
-      vignettePass.uniforms['offset'].value = 1.06;
-      vignettePass.uniforms['darkness'].value = 0.42;
-      this.composer.addPass(vignettePass);
-      this.composer.addPass(new OutputPass());
+      this.postPipeline = new CinematicPostPipeline(
+        this.renderer,
+        this.scene,
+        this.camera,
+        w,
+        h,
+        false
+      );
+      this.roadReflectionUniforms.tReflection.value = this.postPipeline.reflectionTarget.texture;
+      this.roadReflectionUniforms.uRefStrength.value = 1.0;
       this.renderer.compile(this.scene, this.camera);
+    } else {
+      // Direct native rendering on budget/mobile GPUs (Oppo A57) avoids 19-pass HalfFloat FBO bugs!
+      this.roadReflectionUniforms.uRefStrength.value = 0.0;
     }
 
     window.addEventListener('resize', this.handleResize);
@@ -482,6 +551,11 @@ export class PuneGameEngine {
     this.orbitYawOffset = 0;
     this.orbitPitch = 0.28;
     this.orbitDistScale = 1.0;
+    this.smoothCamYaw = this.vehicle.heading;
+    this.smoothWalkYaw = this.walker.heading;
+    this.smoothOrbitPitch = 0.28;
+    this.smoothOrbitDistScale = 1.0;
+    this.smoothCamDist = 9.5;
     this.run.phase = 'playing';
     document.body.dataset.state = 'playing';
     const fx = -Math.sin(this.vehicle.heading);
@@ -517,6 +591,11 @@ export class PuneGameEngine {
     this.orbitYawOffset = 0;
     this.orbitPitch = 0.28;
     this.orbitDistScale = 1.0;
+    this.smoothCamYaw = this.vehicle.heading;
+    this.smoothWalkYaw = this.walker.heading;
+    this.smoothOrbitPitch = 0.28;
+    this.smoothOrbitDistScale = 1.0;
+    this.smoothCamDist = 9.5;
     if (this.walkerRig) this.walkerRig.group.visible = false;
     if (this.playerRig?.driverRig) this.playerRig.driverRig.group.visible = true;
     const best = this.run.bestScore;
@@ -602,6 +681,9 @@ export class PuneGameEngine {
       'taxi',
       'motorcycle',
       'sportscar',
+      'luxury_sedan',
+      'luxury_suv',
+      'tractor',
       'tempo',
       'bus',
       'airport_cart',
@@ -833,7 +915,7 @@ export class PuneGameEngine {
   }
 
   private buildSkyAndLights(): void {
-    const skyGeo = new THREE.SphereGeometry(720, 32, 22);
+    const skyGeo = new THREE.SphereGeometry(this.isLowMemoryMobile ? 440 : 720, this.isLowMemoryMobile ? 24 : 32, this.isLowMemoryMobile ? 16 : 22);
     this.skyMat = new THREE.ShaderMaterial({
       side: THREE.BackSide,
       depthWrite: false,
@@ -893,16 +975,29 @@ export class PuneGameEngine {
         void main() {
           vec3 dir = normalize(vWorldPos);
           float h = clamp(dir.y * 1.45, 0.0, 1.0);
-          vec3 col = mix(uHorizon, uTop, pow(h, 0.62));
+          vec3 col = mix(uHorizon, uTop, pow(max(h, 0.0001), 0.62));
 
           vec3 sunNorm = normalize(uSunDir);
-          float sunAmt = max(dot(dir, sunNorm), 0.0);
-          float sunGlow = pow(sunAmt, 10.0) * 0.34 + pow(sunAmt, 110.0) * 0.85;
-          float sunDisc = smoothstep(0.9986, 0.99945, sunAmt);
-          col += uSunColor * (sunGlow + sunDisc * 1.35);
+          float sunAmt = max(dot(dir, sunNorm), 0.0001);
+          float sunGlow = pow(sunAmt, 10.0) * 0.55 + pow(sunAmt, 90.0) * 1.65;
+          float sunDisc = smoothstep(0.9984, 0.99935, sunAmt);
+          // HDR sun disk far brighter than white (> 14.0) drives 7-level HDR bloom & god-rays!
+          col += uSunColor * (sunGlow + sunDisc * 15.0);
 
-          // Procedural volumetric-feel cumulus clouds projected across upper sky dome
+          // Lightweight sky clouds on mobile (skips 8-octave fbm noise loop for smooth FPS!)
           if (dir.y > 0.025) {
+            ${
+              this.isLowMemoryMobile
+                ? `
+            vec2 uv = dir.xz / (dir.y + 0.25);
+            float w = sin(uv.x * 1.4 + uTime * 0.08) * cos(uv.y * 1.15 - uTime * 0.05);
+            float w2 = cos((uv.x - uv.y) * 2.1 + uTime * 0.06) * 0.5;
+            float density = smoothstep(0.18, 0.92, w * 0.7 + w2 + 0.32);
+            float horizonFade = smoothstep(0.025, 0.28, dir.y);
+            vec3 cloudShade = mix(uTop * 0.76 + uHorizon * 0.24, uCloudTint, 0.62);
+            col = mix(col, cloudShade, density * horizonFade * 0.45);
+            `
+                : `
             vec2 uv = dir.xz / (dir.y + 0.16);
             uv += vec2(uTime * 0.012, uTime * 0.004);
             float n = fbm(uv * 1.55);
@@ -912,6 +1007,8 @@ export class PuneGameEngine {
             vec3 cloudShade = mix(uTop * 0.78 + uHorizon * 0.22, uCloudTint, 0.55 + 0.45 * pow(sunAmt, 2.0));
             cloudShade += uSunColor * pow(sunAmt, 6.0) * 0.38;
             col = mix(col, cloudShade, density * horizonFade * 0.72);
+            `
+            }
           }
 
           gl_FragColor = vec4(col, 1.0);
@@ -920,30 +1017,51 @@ export class PuneGameEngine {
     });
     this.scene.add(new THREE.Mesh(skyGeo, this.skyMat));
 
-    this.hemiLight = new THREE.HemisphereLight(0xa8cbe8, 0x6e573e, 0.95);
+    this.hemiLight = new THREE.HemisphereLight(0x9ec8f5, 0x756248, 1.0);
     this.scene.add(this.hemiLight);
 
-    this.sunLight = new THREE.DirectionalLight(0xffd494, 2.65);
-    this.sunLight.position.set(-130, 110, 120);
-    this.sunLight.castShadow = !this.isSoftwareGl;
-    const shadowRes = this.isLowMemoryMobile ? 1024 : 2048;
-    this.sunLight.shadow.mapSize.set(shadowRes, shadowRes);
-    this.sunLight.shadow.camera.near = 15;
-    this.sunLight.shadow.camera.far = 360;
-    const d = this.isLowMemoryMobile ? 52 : 66;
-    this.sunLight.shadow.camera.left = -d;
-    this.sunLight.shadow.camera.right = d;
-    this.sunLight.shadow.camera.top = d;
-    this.sunLight.shadow.camera.bottom = -d;
-    this.sunLight.shadow.bias = -0.00035;
-    this.sunLight.shadow.normalBias = 0.022;
-    this.sunLight.shadow.radius = 2.4;
+    // Single mobile-friendly sun shadow map (disabled on PowerVR/low-tier GPUs where contact shadows shine at 2x FPS)
+    this.sunLight = new THREE.DirectionalLight(0xffbc6b, 2.4);
+    this.sunLight.position.set(165, 38, 88);
+    this.sunLight.castShadow = !this.isSoftwareGl && !this.isLowTierGpu;
+    const shadowSize = this.isLowMemoryMobile ? 512 : 1024;
+    this.sunLight.shadow.mapSize.set(shadowSize, shadowSize);
+    this.sunLight.shadow.camera.near = 10;
+    this.sunLight.shadow.camera.far = 380;
+    const dShadow = this.isLowMemoryMobile ? 42 : 68;
+    this.sunLight.shadow.camera.left = -dShadow;
+    this.sunLight.shadow.camera.right = dShadow;
+    this.sunLight.shadow.camera.top = dShadow;
+    this.sunLight.shadow.camera.bottom = -dShadow;
+    this.sunLight.shadow.bias = -0.00045;
+    this.sunLight.shadow.normalBias = 0.032;
+    this.sunLight.shadow.radius = this.isLowMemoryMobile ? 1.5 : 2.2;
     this.scene.add(this.sunLight);
     this.scene.add(this.sunLight.target);
 
-    this.rimLight = new THREE.DirectionalLight(0x88b8e6, 0.62);
-    this.rimLight.position.set(130, 75, -130);
-    this.scene.add(this.rimLight);
+    if (!this.isLowMemoryMobile) {
+      this.rimLight = new THREE.DirectionalLight(0x88b8e6, 0.55);
+      this.rimLight.position.set(-140, 68, -110);
+      this.scene.add(this.rimLight);
+
+      // Dedicated brake-light PointLight (mobile uses zero-cost additive crimson road decal below)
+      this.brakeRoadLight = new THREE.PointLight(0xff1e1e, 0, 14, 1.5);
+      this.scene.add(this.brakeRoadLight);
+    }
+
+    this.brakeGlowMat = new THREE.MeshBasicMaterial({
+      map: this.textures.particleGlow,
+      color: 0xff1414,
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    });
+    const brakeGlowGeo = new THREE.PlaneGeometry(5.6, 7.2);
+    brakeGlowGeo.rotateX(-Math.PI / 2);
+    this.brakeGlowDecal = new THREE.Mesh(brakeGlowGeo, this.brakeGlowMat);
+    this.brakeGlowDecal.position.y = 0.115;
+    this.scene.add(this.brakeGlowDecal);
 
     // Reusable vehicle high-beam headlight SpotLight + volumetric beam cone
     this.headlightSpot = new THREE.SpotLight(0xfff1cc, 0, 58, Math.PI / 5.5, 0.55, 1.35);
@@ -969,18 +1087,20 @@ export class PuneGameEngine {
     this.headlightBeamGroup.visible = false;
     this.scene.add(this.headlightBeamGroup);
 
-    // Warm interior point lights inside enterable sanctuaries & wada courtyards
-    const dagLight = new THREE.PointLight(0xffb84d, 4.5, 18, 1.5);
-    dagLight.position.set(34, 3.8, 40.4);
-    this.scene.add(dagLight);
+    // Extra sanctuary point lights only on desktop/flagship GPUs (saves ~30% fragment cost per pixel on mobile!)
+    if (!this.isLowMemoryMobile) {
+      const dagLight = new THREE.PointLight(0xffb84d, 4.5, 18, 1.5);
+      dagLight.position.set(34, 3.8, 40.4);
+      this.scene.add(dagLight);
 
-    const wadaLight = new THREE.PointLight(0xffaa44, 4.0, 22, 1.4);
-    wadaLight.position.set(0, 3.8, -30.5);
-    this.scene.add(wadaLight);
+      const wadaLight = new THREE.PointLight(0xffaa44, 4.0, 22, 1.4);
+      wadaLight.position.set(0, 3.8, -30.5);
+      this.scene.add(wadaLight);
 
-    const caveLight = new THREE.PointLight(0xff9f38, 4.2, 16, 1.5);
-    caveLight.position.set(-71, 2.8, -12.0);
-    this.scene.add(caveLight);
+      const caveLight = new THREE.PointLight(0xff9f38, 4.2, 16, 1.5);
+      caveLight.position.set(-71, 2.8, -12.0);
+      this.scene.add(caveLight);
+    }
   }
 
   private applyTimeOfDay(tod: TimeOfDay): void {
@@ -991,22 +1111,21 @@ export class PuneGameEngine {
     this.skyMat.uniforms.uSunDir.value.set(p.sunPos[0], p.sunPos[1], p.sunPos[2]).normalize();
     this.skyMat.uniforms.uSunColor.value.set(p.sunColor);
     this.skyMat.uniforms.uCloudTint.value.set(
-      tod === 'morning' ? '#ffffff' : tod === 'twilight' ? '#e69b86' : '#fff0d8'
+      tod === 'morning' ? '#ffebd1' : tod === 'twilight' ? '#e69b86' : '#fff0d8'
     );
-    this.scene.fog = new THREE.Fog(p.fog, p.fogNear, p.fogFar);
+    const fogNear = this.isLowMemoryMobile ? Math.min(p.fogNear, 130) : p.fogNear;
+    const fogFar = this.isLowMemoryMobile ? Math.min(p.fogFar, 385) : p.fogFar;
+    this.scene.fog = new THREE.Fog(p.fog, fogNear, fogFar);
     this.scene.background = new THREE.Color(p.fog);
     this.sunLight.color.set(p.sunColor);
     this.sunLight.intensity = p.sunInt;
     this.sunLight.position.set(p.sunPos[0], p.sunPos[1], p.sunPos[2]);
     this.hemiLight.color.set(p.hemiSky);
     this.hemiLight.groundColor.set(p.hemiGround);
-    this.hemiLight.intensity = p.hemiInt;
+    this.hemiLight.intensity = this.isLowMemoryMobile ? p.hemiInt + 0.22 : p.hemiInt;
     this.renderer.toneMappingExposure = p.exposure;
-    if (this.bloomPass) {
-      this.bloomPass.strength = p.lampsOn ? 0.34 : 0.22;
-    }
     if (this.lampBulbMat) {
-      this.lampBulbMat.emissiveIntensity = p.lampsOn ? 2.8 : 0.35;
+      this.lampBulbMat.emissiveIntensity = p.lampsOn ? 3.2 : 0.45;
     }
     if (this.lampPoolMat) {
       this.lampPoolMat.opacity = p.lampsOn ? 0.42 : 0.0;
@@ -1031,7 +1150,7 @@ export class PuneGameEngine {
   }
 
   private buildTerrainAndRiver(): void {
-    const segs = 96;
+    const segs = this.isLowMemoryMobile ? 64 : 96;
     const size = WORLD_TERRAIN_RADIUS * 2;
     const geo = new THREE.PlaneGeometry(size, size, segs, segs);
     geo.rotateX(-Math.PI / 2);
@@ -1048,19 +1167,19 @@ export class PuneGameEngine {
     }
     geo.computeVertexNormals();
 
-    const terrain = new THREE.Mesh(
-      geo,
-      new THREE.MeshStandardMaterial({
-        color: 0xffffff,
-        map: this.textures.grassMap,
-        normalMap: this.textures.grassNormal,
-        normalScale: new THREE.Vector2(0.75, 0.75),
-        roughness: 0.92,
-        metalness: 0.02,
-        envMapIntensity: 0.55,
-      })
-    );
-    terrain.receiveShadow = true;
+    const terrainMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      map: this.textures.grassMap,
+      roughness: 0.92,
+      metalness: 0.02,
+      envMapIntensity: this.isLowMemoryMobile ? 0.35 : 0.55,
+    });
+    if (!this.isLowMemoryMobile) {
+      terrainMat.normalMap = this.textures.grassNormal;
+      terrainMat.normalScale = new THREE.Vector2(0.75, 0.75);
+    }
+    const terrain = new THREE.Mesh(geo, terrainMat);
+    terrain.receiveShadow = !this.isLowTierGpu;
     this.scene.add(terrain);
 
     // 360° Distant Sahyadri Mountain Range encircling the Pune Valley
@@ -1120,36 +1239,40 @@ export class PuneGameEngine {
     // Shimmering Mutha River across entire north-south valley with animated water normal waves
     this.riverMat = new THREE.MeshStandardMaterial({
       color: 0x248299,
-      normalMap: this.textures.waterNormal,
-      normalScale: new THREE.Vector2(0.45, 0.45),
       roughness: 0.14,
       metalness: 0.44,
-      envMapIntensity: 1.65,
+      envMapIntensity: this.isLowMemoryMobile ? 0.9 : 1.65,
     });
+    if (!this.isLowMemoryMobile) {
+      this.riverMat.normalMap = this.textures.waterNormal;
+      this.riverMat.normalScale = new THREE.Vector2(0.45, 0.45);
+    }
     const riverPlane = new THREE.Mesh(
       new THREE.PlaneGeometry(RIVER_HALF_WIDTH * 2 + 1.8, 740),
       this.riverMat
     );
     riverPlane.rotation.x = -Math.PI / 2;
     riverPlane.position.set(RIVER_CENTER_X, -0.58, 0);
-    riverPlane.receiveShadow = true;
+    riverPlane.receiveShadow = !this.isLowTierGpu;
     this.scene.add(riverPlane);
 
     // Continuous stone embankment walls — rendered from EXACT same RIVER_WALLS collider array!
     const bankMat = new THREE.MeshStandardMaterial({
       color: 0xffffff,
       map: this.textures.basaltMap,
-      normalMap: this.textures.basaltNormal,
-      normalScale: new THREE.Vector2(1.0, 1.0),
       roughness: 0.86,
     });
+    if (!this.isLowMemoryMobile) {
+      bankMat.normalMap = this.textures.basaltNormal;
+      bankMat.normalScale = new THREE.Vector2(1.0, 1.0);
+    }
     for (const w of RIVER_WALLS) {
       const width = w.maxX - w.minX;
       const len = w.maxZ - w.minZ;
       const wall = new THREE.Mesh(new THREE.BoxGeometry(width, w.height, len), bankMat);
       wall.position.set((w.minX + w.maxX) * 0.5, 0.15, (w.minZ + w.maxZ) * 0.5);
-      wall.receiveShadow = true;
-      wall.castShadow = true;
+      wall.receiveShadow = !this.isLowTierGpu;
+      wall.castShadow = !this.isLowTierGpu;
       this.scene.add(wall);
     }
   }
@@ -1163,10 +1286,12 @@ export class PuneGameEngine {
     const bridgeStoneMat = new THREE.MeshStandardMaterial({
       color: 0xffffff,
       map: this.textures.basaltMap,
-      normalMap: this.textures.basaltNormal,
-      normalScale: new THREE.Vector2(1.0, 1.0),
       roughness: 0.84,
     });
+    if (!this.isLowMemoryMobile) {
+      bridgeStoneMat.normalMap = this.textures.basaltNormal;
+      bridgeStoneMat.normalScale = new THREE.Vector2(1.0, 1.0);
+    }
     const curbMat = new THREE.MeshStandardMaterial({
       color: 0xb5aba0,
       map: this.textures.courtyardMap,
@@ -1184,21 +1309,108 @@ export class PuneGameEngine {
       const isHorizontal = Math.abs(dx) > Math.abs(dz);
       const repY = Math.max(1, len / 12);
 
+      const puddleClone = this.textures.asphaltPuddleMask.clone();
+      puddleClone.wrapS = THREE.RepeatWrapping;
+      puddleClone.wrapT = THREE.RepeatWrapping;
+      puddleClone.needsUpdate = true;
+      puddleClone.repeat.set(1, repY);
+
       const mat = new THREE.MeshStandardMaterial({
         color: 0xffffff,
         map: this.textures.asphaltMap.clone(),
-        normalMap: this.textures.asphaltNormal.clone(),
-        normalScale: new THREE.Vector2(0.7, 0.7),
         roughnessMap: this.textures.asphaltRoughness.clone(),
-        roughness: 0.96,
-        envMapIntensity: 1.05,
+        roughness: 0.94,
+        envMapIntensity: this.isLowMemoryMobile ? 0.35 : 0.52,
       });
       mat.map!.needsUpdate = true;
       mat.map!.repeat.set(1, repY);
-      mat.normalMap!.needsUpdate = true;
-      mat.normalMap!.repeat.set(1, repY);
       mat.roughnessMap!.needsUpdate = true;
       mat.roughnessMap!.repeat.set(1, repY);
+      if (!this.isLowMemoryMobile) {
+        mat.normalMap = this.textures.asphaltNormal.clone();
+        mat.normalScale = new THREE.Vector2(0.46, 0.46);
+        mat.normalMap.needsUpdate = true;
+        mat.normalMap.repeat.set(1, repY);
+      }
+
+      // Planar mirror reflection in puddles (sharp) & damp asphalt (blurry) on desktop/flagship GPUs.
+      // Skipped on low-memory/PowerVR mobile GPUs (Oppo A57) to keep road shaders rock-solid and fast.
+      if (!this.isSoftwareGl && !this.isLowMemoryMobile) {
+        const sharedRefUniforms = this.roadReflectionUniforms;
+        mat.customProgramCacheKey = () => 'pune-planar-wet-road-v2';
+        mat.onBeforeCompile = (shader) => {
+          shader.uniforms.tReflection = sharedRefUniforms.tReflection;
+          shader.uniforms.uMirrorMatrix = sharedRefUniforms.uMirrorMatrix;
+          shader.uniforms.uRefStrength = sharedRefUniforms.uRefStrength;
+          shader.uniforms.tPuddleMask = { value: puddleClone };
+          shader.uniforms.uPuddleRepeat = { value: repY };
+
+          shader.vertexShader = shader.vertexShader
+            .replace(
+              '#include <common>',
+              /* glsl */ `
+              #include <common>
+              uniform mat4 uMirrorMatrix;
+              varying vec4 vMirrorCoord;
+              varying vec2 vRoadUv;
+              `
+            )
+            .replace(
+              '#include <worldpos_vertex>',
+              /* glsl */ `
+              #include <worldpos_vertex>
+              vMirrorCoord = uMirrorMatrix * modelMatrix * vec4(transformed, 1.0);
+              vRoadUv = uv;
+              `
+            );
+
+          shader.fragmentShader = shader.fragmentShader
+            .replace(
+              '#include <common>',
+              /* glsl */ `
+              #include <common>
+              uniform sampler2D tReflection;
+              uniform sampler2D tPuddleMask;
+              uniform float uRefStrength;
+              uniform float uPuddleRepeat;
+              varying vec4 vMirrorCoord;
+              varying vec2 vRoadUv;
+              `
+            )
+            .replace(
+              '#include <dithering_fragment>',
+              /* glsl */ `
+              if (uRefStrength > 0.01 && vMirrorCoord.w > 0.01) {
+                vec2 mUv = vMirrorCoord.xy / vMirrorCoord.w;
+                if (mUv.x > 0.01 && mUv.x < 0.99 && mUv.y > 0.01 && mUv.y < 0.99) {
+                  float pMask = texture2D(tPuddleMask, vec2(vRoadUv.x, vRoadUv.y * uPuddleRepeat)).r;
+                  vec3 vDir = normalize(vViewPosition);
+                  float ndotv = clamp(dot(normalize(normal), vDir), 0.0, 1.0);
+                  float fres = 0.08 + 0.92 * pow(max(1.0 - ndotv, 0.0001), 3.6);
+
+                  // Sharp mirror reflection inside standing puddles
+                  vec3 sharpRef = texture2D(tReflection, clamp(mUv, 0.002, 0.998)).rgb;
+
+                  // Blurry streaked reflection across damp asphalt
+                  vec2 blurStep = vec2(0.0085, 0.016);
+                  vec3 dampRef =
+                    texture2D(tReflection, clamp(mUv + vec2(-blurStep.x, 0.0), 0.002, 0.998)).rgb * 0.2 +
+                    texture2D(tReflection, clamp(mUv + vec2( blurStep.x, 0.0), 0.002, 0.998)).rgb * 0.2 +
+                    texture2D(tReflection, clamp(mUv + vec2(0.0, -blurStep.y), 0.002, 0.998)).rgb * 0.2 +
+                    texture2D(tReflection, clamp(mUv + vec2(0.0,  blurStep.y), 0.002, 0.998)).rgb * 0.2 +
+                    sharpRef * 0.2;
+
+                  float isPuddle = smoothstep(0.48, 0.88, pMask);
+                  vec3 reflCol = mix(dampRef, sharpRef, isPuddle);
+                  float reflAmt = mix(0.14, 0.68, isPuddle) * fres * uRefStrength;
+                  gl_FragColor.rgb = mix(gl_FragColor.rgb, reflCol, clamp(reflAmt, 0.0, 0.68));
+                }
+              }
+              #include <dithering_fragment>
+              `
+            );
+        };
+      }
 
       const road = new THREE.Mesh(new THREE.PlaneGeometry(r.width, len), mat);
       road.rotation.x = -Math.PI / 2;
@@ -1206,6 +1418,7 @@ export class PuneGameEngine {
       road.position.set((r.x1 + r.x2) * 0.5, isHorizontal ? 0.08 : 0.06, (r.z1 + r.z2) * 0.5);
       road.receiveShadow = true;
       this.scene.add(road);
+      this.roadMeshes.push(road);
 
       // Decorative stone curb stones along road shoulders (purely low trim outside intersections & river)
       const count = Math.floor(len / 7.5);
@@ -1229,6 +1442,21 @@ export class PuneGameEngine {
             const cx = px + perpX * side * halfSpan;
             const cz = pz + perpZ * side * halfSpan;
             if (Math.abs(cx - RIVER_CENTER_X) < RIVER_HALF_WIDTH + 3.0) continue;
+            // Skip curbs overlapping any perpendicular road intersection
+            const hitsPerpRoad = ROADS.some((other) => {
+              if (other.isBridge || other.id === r.id) return false;
+              const oHoriz = Math.abs(other.x2 - other.x1) > Math.abs(other.z2 - other.z1);
+              if (oHoriz === isHorizontal) return false;
+              if (oHoriz) {
+                const minX = Math.min(other.x1, other.x2) - 1;
+                const maxX = Math.max(other.x1, other.x2) + 1;
+                return cx >= minX && cx <= maxX && Math.abs(cz - other.z1) < other.width * 0.5 + 2.8;
+              }
+              const minZ = Math.min(other.z1, other.z2) - 1;
+              const maxZ = Math.max(other.z1, other.z2) + 1;
+              return cz >= minZ && cz <= maxZ && Math.abs(cx - other.x1) < other.width * 0.5 + 2.8;
+            });
+            if (hitsPerpRoad) continue;
             curbTransforms.push({ x: cx, y: 0.09, z: cz, sx: 0.36, sz: 5.2, rotY: angle });
           }
         }
@@ -1288,24 +1516,15 @@ export class PuneGameEngine {
       }
     }
 
-    // Overhead Highway Directional Gantries (high y=6.3m clearance so buses & vehicles pass smoothly beneath!)
+    // Overhead Highway Directional Gantries with readable Pune destination boards (high y=6.3m clearance!)
     const gantrySteelMat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.38, metalness: 0.75 });
-    const gantryBoardMat = new THREE.MeshStandardMaterial({
-      color: 0x047857,
-      roughness: 0.42,
-      emissive: 0x065f46,
-      emissiveIntensity: 0.28,
-    });
-    const gantryTrimMat = new THREE.MeshStandardMaterial({
-      color: 0xf8fafc,
-      emissive: 0xe2e8f0,
-      emissiveIntensity: 0.35,
-    });
-    const gantries: { x: number; z: number; span: number; rotY: number }[] = [
-      { x: 46, z: 12, span: 17.5, rotY: Math.PI / 2 },    // Laxmi Rd Eastbound
-      { x: -124, z: -126, span: 16.5, rotY: Math.PI / 2 }, // Baner-KP Rd Westbound
-      { x: 68, z: -30, span: 16.5, rotY: 0 },              // Station Rd
-      { x: -88, z: 54, span: 16.5, rotY: 0 },              // FC Rd South
+    const gantries: { x: number; z: number; span: number; rotY: number; line1: string; line2: string }[] = [
+      { x: 46, z: 12, span: 17.5, rotY: Math.PI / 2, line1: '← SHANIWAR WADA', line2: 'PUNE JUNCTION · CAMP →' },
+      { x: -124, z: -126, span: 16.5, rotY: Math.PI / 2, line1: '← HINJEWADI IT PARK', line2: 'KOREGAON PARK →' },
+      { x: 68, z: -30, span: 16.5, rotY: 0, line1: '↑ PUNE AIRPORT', line2: 'PUNE JUNCTION ↓' },
+      { x: -88, z: 54, span: 16.5, rotY: 0, line1: '↑ FC ROAD · DECCAN', line2: 'SINHAGAD FORT ↓' },
+      { x: -148, z: -168, span: 16.5, rotY: 0, line1: '↑ CHAKAN FACTORY', line2: 'HINJEWADI SKYLINE ↓' },
+      { x: 184, z: -210, span: 17.5, rotY: Math.PI / 2, line1: '← AIRPORT TERMINAL', line2: 'KHARADI WTC →' },
     ];
     for (const g of gantries) {
       const gg = new THREE.Group();
@@ -1317,14 +1536,81 @@ export class PuneGameEngine {
       }
       const truss = new THREE.Mesh(new THREE.BoxGeometry(g.span + 0.6, 0.42, 0.42), gantrySteelMat);
       truss.position.set(0, 6.4, 0);
-      const sign = new THREE.Mesh(new THREE.BoxGeometry(7.2, 1.55, 0.22), gantryBoardMat);
-      sign.position.set(0, 6.45, 0);
-      const stripe = new THREE.Mesh(new THREE.BoxGeometry(6.6, 0.14, 0.26), gantryTrimMat);
-      stripe.position.set(0, 6.9, 0);
-      gg.add(truss, sign, stripe);
+
+      const canvas = document.createElement('canvas');
+      canvas.width = 512;
+      canvas.height = 128;
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        ctx.fillStyle = '#047857';
+        ctx.fillRect(0, 0, 512, 128);
+        ctx.strokeStyle = '#f8fafc';
+        ctx.lineWidth = 8;
+        ctx.strokeRect(8, 8, 496, 112);
+        ctx.fillStyle = '#f8fafc';
+        ctx.font = 'bold 34px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(g.line1, 256, 44);
+        ctx.fillStyle = '#fde68a';
+        ctx.font = 'bold 28px sans-serif';
+        ctx.fillText(g.line2, 256, 88);
+      }
+      const signTex = new THREE.CanvasTexture(canvas);
+      signTex.colorSpace = THREE.SRGBColorSpace;
+      const signMat = new THREE.MeshBasicMaterial({ map: signTex });
+      const signBackMat = new THREE.MeshStandardMaterial({ color: 0x065f46, roughness: 0.45 });
+      const sign = new THREE.Mesh(new THREE.BoxGeometry(7.6, 1.72, 0.24), [
+        signBackMat,
+        signBackMat,
+        signBackMat,
+        signBackMat,
+        signMat,
+        signMat,
+      ]);
+      sign.position.set(0, 6.48, 0);
+      gg.add(truss, sign);
       gg.position.set(g.x, 0, g.z);
       gg.rotation.y = g.rotY;
       this.scene.add(gg);
+    }
+
+    // Instanced low center median dividers on outer ring expressways (purely crisp visual guide outside intersections & bridges)
+    const medianIds = new Set(['north-outer-ring', 'south-outer-ring', 'east-outer-ave', 'west-outer-ave']);
+    const medianTransforms: { x: number; z: number; sx: number; sz: number; rotY: number }[] = [];
+    for (const r of ROADS) {
+      if (!medianIds.has(r.id)) continue;
+      const dx = r.x2 - r.x1;
+      const dz = r.z2 - r.z1;
+      const len = Math.hypot(dx, dz);
+      const angle = Math.atan2(dx, dz);
+      const count = Math.floor(len / 9.5);
+      for (let i = 0; i < count; i++) {
+        const t = (i + 0.5) / count;
+        const px = r.x1 + dx * t;
+        const pz = r.z1 + dz * t;
+        if (Math.abs(px - RIVER_CENTER_X) < RIVER_HALF_WIDTH + 6.5) continue;
+        // Leave wide openings at intersections
+        const nearX = [-246, -148, -88, 0, 68, 136, 232].some((ix) => Math.abs(px - ix) < 10.5 && Math.abs(dx) > Math.abs(dz));
+        const nearZ = [-210, -126, -56, 12, 82, 152, 212].some((iz) => Math.abs(pz - iz) < 10.5 && Math.abs(dz) > Math.abs(dx));
+        if (nearX || nearZ) continue;
+        medianTransforms.push({ x: px, z: pz, sx: 0.42, sz: 4.8, rotY: angle });
+      }
+    }
+    if (medianTransforms.length > 0) {
+      const medMat = new THREE.MeshStandardMaterial({ color: 0xf59e0b, roughness: 0.65 });
+      const medMesh = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 0.22, 1), medMat, medianTransforms.length);
+      for (let i = 0; i < medianTransforms.length; i++) {
+        const m = medianTransforms[i];
+        _vecA.set(m.x, 0.14, m.z);
+        _quat.setFromEuler(_euler.set(0, m.rotY, 0));
+        _scale.set(m.sx, 1, m.sz);
+        _mat4.compose(_vecA, _quat, _scale);
+        medMesh.setMatrixAt(i, _mat4);
+      }
+      medMesh.instanceMatrix.needsUpdate = true;
+      medMesh.computeBoundingSphere();
+      this.scene.add(medMesh);
     }
 
     // Parvati Hill driving ramp surface (connecting FC Rd West to Parvati plateau)
@@ -1388,21 +1674,43 @@ export class PuneGameEngine {
     const chowks: [number, number][] = [
       [0, 12],
       [68, 12],
+      [136, 12],
       [-88, 12],
+      [68, -56],
+      [136, -56],
+      [-88, -56],
+      [0, 82],
+      [68, 82],
+      [136, -126],
     ];
+    const zebraMatrices: THREE.Matrix4[] = [];
     for (const [cx, cz] of chowks) {
       for (let s = -2; s <= 2; s++) {
-        const stripeN = new THREE.Mesh(new THREE.PlaneGeometry(0.65, 2.2), zebraMat);
-        stripeN.rotation.x = -Math.PI / 2;
-        stripeN.position.set(cx + s * 1.35, 0.105, cz - 6.6);
-        this.scene.add(stripeN);
-
-        const stripeS = new THREE.Mesh(new THREE.PlaneGeometry(0.65, 2.2), zebraMat);
-        stripeS.rotation.x = -Math.PI / 2;
-        stripeS.position.set(cx + s * 1.35, 0.105, cz + 6.6);
-        this.scene.add(stripeS);
+        for (const dz of [-6.8, 6.8]) {
+          const mat = new THREE.Matrix4();
+          _vecA.set(cx + s * 1.35, 0.105, cz + dz);
+          _quat.setFromEuler(_euler.set(-Math.PI / 2, 0, 0));
+          _scale.set(1, 1, 1);
+          mat.compose(_vecA, _quat, _scale);
+          zebraMatrices.push(mat);
+        }
+        for (const dx of [-6.8, 6.8]) {
+          const mat = new THREE.Matrix4();
+          _vecA.set(cx + dx, 0.105, cz + s * 1.35);
+          _quat.setFromEuler(_euler.set(-Math.PI / 2, 0, Math.PI / 2));
+          _scale.set(1, 1, 1);
+          mat.compose(_vecA, _quat, _scale);
+          zebraMatrices.push(mat);
+        }
       }
     }
+    const zebraMesh = new THREE.InstancedMesh(new THREE.PlaneGeometry(0.65, 2.2), zebraMat, zebraMatrices.length);
+    for (let i = 0; i < zebraMatrices.length; i++) {
+      zebraMesh.setMatrixAt(i, zebraMatrices[i]);
+    }
+    zebraMesh.instanceMatrix.needsUpdate = true;
+    zebraMesh.computeBoundingSphere();
+    this.scene.add(zebraMesh);
   }
 
   private buildLandmarks(): void {
@@ -1559,16 +1867,14 @@ export class PuneGameEngine {
       blending: THREE.AdditiveBlending,
     });
 
-    const baseGeo = new THREE.CylinderGeometry(0.24, 0.32, 0.75, 10);
-    const poleGeo = new THREE.CylinderGeometry(0.11, 0.16, 5.2, 8);
-    const capGeo = new THREE.ConeGeometry(0.42, 0.36, 8);
-    const bulbGeo = new THREE.SphereGeometry(0.28, 10, 8);
+    const lampGeo = createHeritageLampPostGeometry(this.isLowMemoryMobile);
+    const hoodGeo = createHeritageLampHoodGeometry(this.isLowMemoryMobile);
+    const bulbGeo = new THREE.SphereGeometry(0.24, this.isLowMemoryMobile ? 7 : 10, this.isLowMemoryMobile ? 6 : 8);
     const poolGeo = new THREE.PlaneGeometry(7.5, 7.5);
     poolGeo.rotateX(-Math.PI / 2);
 
-    const bases = new THREE.InstancedMesh(baseGeo, poleMat, LAMP_POLES.length);
-    const poles = new THREE.InstancedMesh(poleGeo, poleMat, LAMP_POLES.length);
-    const caps = new THREE.InstancedMesh(capGeo, poleMat, LAMP_POLES.length);
+    const lamps = new THREE.InstancedMesh(lampGeo, poleMat, LAMP_POLES.length);
+    const hoods = new THREE.InstancedMesh(hoodGeo, poleMat, LAMP_POLES.length);
     const bulbs = new THREE.InstancedMesh(bulbGeo, this.lampBulbMat, LAMP_POLES.length);
     const pools = new THREE.InstancedMesh(poolGeo, this.lampPoolMat, LAMP_POLES.length);
     _quat.identity();
@@ -1577,19 +1883,15 @@ export class PuneGameEngine {
     for (let i = 0; i < LAMP_POLES.length; i++) {
       const p = LAMP_POLES[i];
       const py = groundHeightAt(p.x, p.z);
-      _vecA.set(p.x, py + 0.38, p.z);
+      _vecA.set(p.x, py, p.z);
       _mat4.compose(_vecA, _quat, _scale);
-      bases.setMatrixAt(i, _mat4);
+      lamps.setMatrixAt(i, _mat4);
 
-      _vecA.set(p.x, py + 2.8, p.z);
+      _vecA.set(p.x, py + 5.56, p.z);
       _mat4.compose(_vecA, _quat, _scale);
-      poles.setMatrixAt(i, _mat4);
+      hoods.setMatrixAt(i, _mat4);
 
-      _vecA.set(p.x, py + 5.75, p.z);
-      _mat4.compose(_vecA, _quat, _scale);
-      caps.setMatrixAt(i, _mat4);
-
-      _vecA.set(p.x, py + 5.45, p.z);
+      _vecA.set(p.x, py + 5.38, p.z);
       _mat4.compose(_vecA, _quat, _scale);
       bulbs.setMatrixAt(i, _mat4);
 
@@ -1597,16 +1899,16 @@ export class PuneGameEngine {
       _mat4.compose(_vecA, _quat, _scale);
       pools.setMatrixAt(i, _mat4);
     }
-    for (const m of [bases, poles, caps, bulbs, pools]) {
+    for (const m of [lamps, hoods, bulbs, pools]) {
       m.instanceMatrix.needsUpdate = true;
       m.computeBoundingSphere();
     }
-    this.scene.add(bases, poles, caps, bulbs, pools);
+    this.scene.add(lamps, hoods, bulbs, pools);
 
-    // Chowk Traffic Signal Stanchions at major intersection corners
-    const sigRedMat = new THREE.MeshStandardMaterial({ color: 0xef4444, emissive: 0xef4444, emissiveIntensity: 1.5 });
-    const sigAmberMat = new THREE.MeshStandardMaterial({ color: 0xf59e0b, emissive: 0xf59e0b, emissiveIntensity: 0.9 });
-    const sigGreenMat = new THREE.MeshStandardMaterial({ color: 0x22c55e, emissive: 0x22c55e, emissiveIntensity: 1.5 });
+    // Emissive Traffic Signal Stanchions (HDR bloom lenses!)
+    const sigRedMat = new THREE.MeshStandardMaterial({ color: 0xef4444, emissive: 0xff2222, emissiveIntensity: 3.6 });
+    const sigAmberMat = new THREE.MeshStandardMaterial({ color: 0xf59e0b, emissive: 0xffaa00, emissiveIntensity: 2.8 });
+    const sigGreenMat = new THREE.MeshStandardMaterial({ color: 0x22c55e, emissive: 0x22ff66, emissiveIntensity: 3.6 });
     const signalCorners: [number, number][] = [
       [8.4, 2.2],
       [-8.4, 21.8],
@@ -1632,6 +1934,146 @@ export class PuneGameEngine {
       this.scene.add(sg);
     }
 
+    // PMPML City Bus Shelters along safe roadside sidewalks (clear of driving lanes & colliders!)
+    const shelterRoofMat = new THREE.MeshStandardMaterial({ color: 0xb91c1c, roughness: 0.48, metalness: 0.25 });
+    const shelterGlassMat = new THREE.MeshStandardMaterial({
+      color: 0xbae6fd,
+      transparent: true,
+      opacity: 0.42,
+      roughness: 0.12,
+      metalness: 0.5,
+    });
+    const benchWoodMat = new THREE.MeshStandardMaterial({ color: 0x8d5b34, roughness: 0.8 });
+    const shelterSpots: { x: number; z: number; rotY: number }[] = [
+      { x: 38, z: 22.5, rotY: 0 },
+      { x: 96, z: 2.0, rotY: Math.PI },
+      { x: -78.2, z: -36, rotY: Math.PI / 2 },
+      { x: 58.2, z: -92, rotY: -Math.PI / 2 },
+      { x: 145.8, z: -32, rotY: Math.PI / 2 },
+      { x: -138.2, z: -98, rotY: Math.PI / 2 },
+    ];
+    const shelterRoofGeo = createCurvedShelterRoofGeometry(5.2, 2.35);
+    for (const bs of shelterSpots) {
+      const bg = new THREE.Group();
+      const slab = new THREE.Mesh(new THREE.BoxGeometry(4.8, 0.14, 1.9), poleMat);
+      slab.position.y = 0.07;
+      for (const px of [-2.1, 2.1]) {
+        const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.09, 2.45, 6), poleMat);
+        leg.position.set(px, 1.25, -0.75);
+        bg.add(leg);
+      }
+      const backGlass = new THREE.Mesh(new THREE.BoxGeometry(4.2, 1.55, 0.08), shelterGlassMat);
+      backGlass.position.set(0, 1.35, -0.78);
+      const roof = new THREE.Mesh(shelterRoofGeo, shelterRoofMat);
+      roof.position.set(0, 2.48, -0.05);
+      roof.castShadow = true;
+      const bench = new THREE.Mesh(new THREE.BoxGeometry(3.4, 0.14, 0.48), benchWoodMat);
+      bench.position.set(0, 0.52, -0.4);
+      bg.add(slab, backGlass, roof, bench);
+      bg.position.set(bs.x, 0, bs.z);
+      bg.rotation.y = bs.rotY;
+      this.scene.add(bg);
+    }
+
+    // Authentic Pune Roadside Chai Tapris (wooden counter + tarpaulin canopy + brass kettle!)
+    const tapriCounterMat = new THREE.MeshStandardMaterial({ color: 0x7c4a26, roughness: 0.85 });
+    const tapriBlueMat = new THREE.MeshStandardMaterial({ color: 0x0284c7, roughness: 0.82 });
+    const tapriOrangeMat = new THREE.MeshStandardMaterial({ color: 0xea580c, roughness: 0.82 });
+    const brassMat = new THREE.MeshStandardMaterial({ color: 0xd9a036, roughness: 0.3, metalness: 0.82 });
+    const tapriSpots: { x: number; z: number; rotY: number; orange?: boolean }[] = [
+      { x: 16.5, z: 22.8, rotY: 0, orange: true },
+      { x: -16.5, z: 22.8, rotY: 0 },
+      { x: 78.2, z: -20, rotY: -Math.PI / 2, orange: true },
+      { x: -78.2, z: 36, rotY: Math.PI / 2 },
+      { x: 126.2, z: -84, rotY: -Math.PI / 2, orange: true },
+    ];
+    const kettleGeo = createChaiKettleGeometry();
+    for (const tp of tapriSpots) {
+      const tg = new THREE.Group();
+      const counter = new THREE.Mesh(new THREE.BoxGeometry(2.2, 1.0, 0.9), tapriCounterMat);
+      counter.position.y = 0.5;
+      counter.castShadow = true;
+      for (const px of [-1.0, 1.0]) {
+        const p = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.05, 2.3, 5), tapriCounterMat);
+        p.position.set(px, 1.15, -0.35);
+        tg.add(p);
+      }
+      const tarp = new THREE.Mesh(new THREE.BoxGeometry(2.6, 0.08, 1.65), tp.orange ? tapriOrangeMat : tapriBlueMat);
+      tarp.position.set(0, 2.28, 0.05);
+      tarp.rotation.x = 0.22;
+      const kettle = new THREE.Mesh(kettleGeo, brassMat);
+      kettle.position.set(-0.55, 1.0, 0.0);
+      const stool = new THREE.Mesh(new THREE.BoxGeometry(1.4, 0.42, 0.36), tapriCounterMat);
+      stool.position.set(0.2, 0.21, 0.85);
+      tg.add(counter, tarp, kettle, stool);
+      tg.position.set(tp.x, 0, tp.z);
+      tg.rotation.y = tp.rotY;
+      this.scene.add(tg);
+    }
+
+    // Instanced lathe-turned sandstone planter urns + carved shrubs at major Pune chowks
+    const planterBoxMat = new THREE.MeshStandardMaterial({ color: 0xd0c2ae, roughness: 0.86 });
+    const planterLeafMat = new THREE.MeshStandardMaterial({ color: 0x3b7a3d, roughness: 0.85 });
+    const planterCoords: [number, number][] = [
+      [-12, 23], [12, 23], [-12, 1], [12, 1],
+      [57, 23], [79, 23], [57, 1], [79, 1],
+      [125, 23], [147, 23], [-77, 23], [-99, 23],
+      [-77, 1], [-99, 1], [125, -45], [147, -45],
+    ];
+    const urnGeo = createPlanterUrnGeometry(this.isLowMemoryMobile);
+    const shrubTopGeo = createOrganicCanopyGeometry(0.56, true);
+    const pUrns = new THREE.InstancedMesh(urnGeo, planterBoxMat, planterCoords.length);
+    const pLeaves = new THREE.InstancedMesh(shrubTopGeo, planterLeafMat, planterCoords.length * 2);
+    const leafTints = [0x3d7b38, 0x4f8e3d, 0x2f682f];
+    for (let i = 0; i < planterCoords.length; i++) {
+      const [px, pz] = planterCoords[i];
+      const py = groundHeightAt(px, pz);
+      _vecA.set(px, py, pz);
+      _quat.identity();
+      _scale.set(1.18, 1.12, 1.18);
+      _mat4.compose(_vecA, _quat, _scale);
+      pUrns.setMatrixAt(i, _mat4);
+
+      _vecA.set(px, py + 0.86, pz);
+      _scale.set(0.95, 1.05, 0.95);
+      _quat.setFromEuler(_euler.set(0, i * 0.9, 0));
+      _mat4.compose(_vecA, _quat, _scale);
+      pLeaves.setMatrixAt(i * 2, _mat4);
+      pLeaves.setColorAt(i * 2, _color.setHex(leafTints[i % leafTints.length]));
+
+      _vecA.set(px + 0.14, py + 1.18, pz - 0.1);
+      _scale.set(0.68, 0.72, 0.68);
+      _quat.setFromEuler(_euler.set(0, i * 1.4, 0));
+      _mat4.compose(_vecA, _quat, _scale);
+      pLeaves.setMatrixAt(i * 2 + 1, _mat4);
+      pLeaves.setColorAt(i * 2 + 1, _color.setHex(leafTints[(i + 1) % leafTints.length]));
+    }
+    pUrns.instanceMatrix.needsUpdate = true;
+    pUrns.computeBoundingSphere();
+    pLeaves.instanceMatrix.needsUpdate = true;
+    if (pLeaves.instanceColor) pLeaves.instanceColor.needsUpdate = true;
+    pLeaves.computeBoundingSphere();
+    this.scene.add(pUrns, pLeaves);
+
+    // Carved Deccan Basalt Heritage Bollards framing Shaniwar Wada plaza (clear of central entrance!)
+    const bollardCoords: [number, number][] = [];
+    for (let bx = -13.5; bx <= -6.8; bx += 2.2) bollardCoords.push([bx, -0.3]);
+    for (let bx = 6.8; bx <= 13.5; bx += 2.2) bollardCoords.push([bx, -0.3]);
+    const bollardGeo = createBasaltBollardGeometry(this.isLowMemoryMobile);
+    const bollardMat = new THREE.MeshStandardMaterial({ color: 0x5c554f, roughness: 0.88, metalness: 0.08 });
+    const bollards = new THREE.InstancedMesh(bollardGeo, bollardMat, bollardCoords.length);
+    _quat.identity();
+    _scale.set(1, 1, 1);
+    for (let i = 0; i < bollardCoords.length; i++) {
+      const [bx, bz] = bollardCoords[i];
+      _vecA.set(bx, groundHeightAt(bx, bz), bz);
+      _mat4.compose(_vecA, _quat, _scale);
+      bollards.setMatrixAt(i, _mat4);
+    }
+    bollards.instanceMatrix.needsUpdate = true;
+    bollards.computeBoundingSphere();
+    this.scene.add(bollards);
+
     // Animated ambient soaring birds circling high over Pune valley
     const birdMat = new THREE.MeshStandardMaterial({ color: 0x26211e, roughness: 0.7 });
     const wingGeo = new THREE.BoxGeometry(0.65, 0.05, 0.22);
@@ -1656,42 +2098,45 @@ export class PuneGameEngine {
       });
     }
 
-    // Warm sunlit airborne dust & pollen motes drifting smoothly through the city
-    const dustCount = this.isLowMemoryMobile ? 100 : 220;
-    const dustPositions = new Float32Array(dustCount * 3);
-    this.dustBasePos = new Float32Array(dustCount * 3);
-    for (let i = 0; i < dustCount; i++) {
-      const x = (Math.random() - 0.5) * 440;
-      const y = 1.6 + Math.random() * 14;
-      const z = (Math.random() - 0.5) * 440;
-      dustPositions[i * 3] = x;
-      dustPositions[i * 3 + 1] = y;
-      dustPositions[i * 3 + 2] = z;
-      this.dustBasePos[i * 3] = x;
-      this.dustBasePos[i * 3 + 1] = y;
-      this.dustBasePos[i * 3 + 2] = z;
+    // Warm sunlit airborne dust & pollen motes drifting smoothly through the city (desktop/flagship)
+    if (!this.isLowMemoryMobile) {
+      const dustCount = 220;
+      const dustPositions = new Float32Array(dustCount * 3);
+      this.dustBasePos = new Float32Array(dustCount * 3);
+      for (let i = 0; i < dustCount; i++) {
+        const x = (Math.random() - 0.5) * 440;
+        const y = 1.6 + Math.random() * 14;
+        const z = (Math.random() - 0.5) * 440;
+        dustPositions[i * 3] = x;
+        dustPositions[i * 3 + 1] = y;
+        dustPositions[i * 3 + 2] = z;
+        this.dustBasePos[i * 3] = x;
+        this.dustBasePos[i * 3 + 1] = y;
+        this.dustBasePos[i * 3 + 2] = z;
+      }
+      const dustGeo = new THREE.BufferGeometry();
+      dustGeo.setAttribute('position', new THREE.BufferAttribute(dustPositions, 3));
+      const dustMat = new THREE.PointsMaterial({
+        size: 0.55,
+        map: this.textures.particleGlow,
+        color: 0xffe8b8,
+        transparent: true,
+        opacity: 0.42,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      });
+      this.dustPoints = new THREE.Points(dustGeo, dustMat);
+      this.scene.add(this.dustPoints);
     }
-    const dustGeo = new THREE.BufferGeometry();
-    dustGeo.setAttribute('position', new THREE.BufferAttribute(dustPositions, 3));
-    const dustMat = new THREE.PointsMaterial({
-      size: 0.55,
-      map: this.textures.particleGlow,
-      color: 0xffe8b8,
-      transparent: true,
-      opacity: 0.42,
-      depthWrite: false,
-      blending: THREE.AdditiveBlending,
-    });
-    this.dustPoints = new THREE.Points(dustGeo, dustMat);
-    this.scene.add(this.dustPoints);
   }
 
   private buildRainTreeGroves(): void {
     const allTrees: { x: number; z: number; scale: number }[] = [...CITY_TREES];
 
     // Dense Sahyadri outer mountain groves framing the expanded 700m city valley
-    for (let i = 0; i < 160; i++) {
-      const a = (i / 160) * Math.PI * 2 + (i % 4) * 0.03;
+    const outerCount = this.isLowMemoryMobile ? 60 : 160;
+    for (let i = 0; i < outerCount; i++) {
+      const a = (i / outerCount) * Math.PI * 2 + (i % 4) * 0.03;
       const r = WORLD_RADIUS + 12 + (i % 5) * 18;
       allTrees.push({
         x: Math.cos(a) * r,
@@ -1700,47 +2145,150 @@ export class PuneGameEngine {
       });
     }
 
-    const trunkGeo = new THREE.CylinderGeometry(0.26, 0.45, 3.8, 7);
-    const trunkMat = new THREE.MeshStandardMaterial({ color: 0x5c412d, roughness: 0.94 });
-    const canopyGeo = new THREE.IcosahedronGeometry(2.7, 1);
-    const canopyMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.88 });
+    // Procedural flared root-buttress rain-tree trunks + curved spreading boughs + sculpted canopies
+    const trunkGeo = createFlaredTreeTrunkGeometry(this.isLowMemoryMobile);
+    const trunkMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      map: this.textures.barkMap,
+      roughness: 0.94,
+    });
+    if (!this.isLowMemoryMobile) {
+      trunkMat.normalMap = this.textures.barkNormal;
+      trunkMat.normalScale = new THREE.Vector2(1.8, 1.8);
+    }
+    const branchGeo = createTreeBranchGeometry(this.isLowMemoryMobile);
+    const canopyGeo = createOrganicCanopyGeometry(2.75, this.isLowMemoryMobile);
+    const canopyMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.86 });
 
     const trunks = new THREE.InstancedMesh(trunkGeo, trunkMat, allTrees.length);
+    const branches = new THREE.InstancedMesh(branchGeo, trunkMat, allTrees.length * 3);
     const canopies = new THREE.InstancedMesh(canopyGeo, canopyMat, allTrees.length);
     const canopiesTop = new THREE.InstancedMesh(canopyGeo, canopyMat, allTrees.length);
 
-    const greens = [0x3d6e32, 0x4b7f36, 0x35612e, 0x5a863a];
+    const greens = [0x3d6e32, 0x4b7f36, 0x35612e, 0x5a863a, 0x467a31];
+    const barkTints = [0xffffff, 0xe8ded2, 0xf2e9dc];
     for (let i = 0; i < allTrees.length; i++) {
       const { x: tx, z: tz, scale: sc } = allTrees[i];
       const ty = groundHeightAt(tx, tz);
+      const yaw = i * 1.1;
 
+      // Bottom-pivoted flared trunk seated cleanly on groundHeightAt
       _scale.set(sc, sc, sc);
-      _quat.setFromEuler(_euler.set(0, i * 1.1, 0));
-      _vecA.set(tx, ty + 1.9 * sc, tz);
+      _quat.setFromEuler(_euler.set(0, yaw, 0));
+      _vecA.set(tx, ty - 0.08 * sc, tz);
       _mat4.compose(_vecA, _quat, _scale);
       trunks.setMatrixAt(i, _mat4);
+      trunks.setColorAt(i, _color.setHex(barkTints[i % barkTints.length]));
 
-      _scale.set(sc * 1.25, sc * 0.62, sc * 1.25);
-      _vecA.set(tx, ty + 4.2 * sc, tz);
+      // 3 sweeping curved umbrella boughs radiating from crown collar
+      for (let b = 0; b < 3; b++) {
+        const bAngle = yaw + b * ((Math.PI * 2) / 3) + (i % 3) * 0.22;
+        _quat.setFromEuler(_euler.set(0, bAngle, 0));
+        _vecA.set(tx, ty + 3.05 * sc, tz);
+        _scale.set(sc * 0.92, sc * 0.88, sc * 0.92);
+        _mat4.compose(_vecA, _quat, _scale);
+        branches.setMatrixAt(i * 3 + b, _mat4);
+      }
+
+      // Main spreading sculpted rain-tree canopy
+      _quat.setFromEuler(_euler.set(0, yaw + 0.4, 0));
+      _scale.set(sc * 1.32, sc * 0.82, sc * 1.24);
+      _vecA.set(tx, ty + 4.45 * sc, tz);
       _mat4.compose(_vecA, _quat, _scale);
       canopies.setMatrixAt(i, _mat4);
       canopies.setColorAt(i, _color.setHex(greens[i % greens.length]));
 
-      _scale.set(sc * 0.82, sc * 0.48, sc * 0.82);
-      _vecA.set(tx + 0.55 * sc, ty + 5.0 * sc, tz - 0.35 * sc);
+      // Asymmetric upper foliage crown catching morning sunlight
+      _quat.setFromEuler(_euler.set(0, yaw + 2.1, 0));
+      _scale.set(sc * 0.88, sc * 0.68, sc * 0.86);
+      _vecA.set(tx + 0.62 * sc, ty + 5.25 * sc, tz - 0.42 * sc);
       _mat4.compose(_vecA, _quat, _scale);
       canopiesTop.setMatrixAt(i, _mat4);
-      canopiesTop.setColorAt(i, _color.setHex(greens[(i + 1) % greens.length]));
+      canopiesTop.setColorAt(i, _color.setHex(greens[(i + 2) % greens.length]));
     }
     trunks.instanceMatrix.needsUpdate = true;
+    branches.instanceMatrix.needsUpdate = true;
     canopies.instanceMatrix.needsUpdate = true;
     canopiesTop.instanceMatrix.needsUpdate = true;
+    if (trunks.instanceColor) trunks.instanceColor.needsUpdate = true;
     if (canopies.instanceColor) canopies.instanceColor.needsUpdate = true;
     if (canopiesTop.instanceColor) canopiesTop.instanceColor.needsUpdate = true;
     trunks.computeBoundingSphere();
+    branches.computeBoundingSphere();
     canopies.computeBoundingSphere();
     canopiesTop.computeBoundingSphere();
-    this.scene.add(trunks, canopies, canopiesTop);
+    this.scene.add(trunks, branches, canopies, canopiesTop);
+
+    // Sahyadri Deccan basalt rock outcrops ringing the outer valley foothills
+    const rockCount = this.isLowMemoryMobile ? 36 : 72;
+    const rockGeo = createBasaltRockGeometry();
+    const rockMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.94, metalness: 0.04 });
+    const rocks = new THREE.InstancedMesh(rockGeo, rockMat, rockCount);
+    const rockColors = [0x6f665d, 0x5d554d, 0x7c7268, 0x675f57];
+    for (let i = 0; i < rockCount; i++) {
+      const a = (i / rockCount) * Math.PI * 2 + (i % 3) * 0.05;
+      const r = WORLD_RADIUS + 8 + (i % 4) * 10;
+      const rx = Math.cos(a) * r;
+      const rz = Math.sin(a) * r;
+      const ry = groundHeightAt(rx, rz);
+      const rs = 1.6 + (i % 5) * 0.85;
+      _vecA.set(rx, ry - 0.15, rz);
+      _quat.setFromEuler(_euler.set((i % 3) * 0.08, i * 1.37, (i % 2) * 0.06));
+      _scale.set(rs * 1.25, rs * 0.85, rs * 1.05);
+      _mat4.compose(_vecA, _quat, _scale);
+      rocks.setMatrixAt(i, _mat4);
+      rocks.setColorAt(i, _color.setHex(rockColors[i % rockColors.length]));
+    }
+    rocks.instanceMatrix.needsUpdate = true;
+    if (rocks.instanceColor) rocks.instanceColor.needsUpdate = true;
+    rocks.computeBoundingSphere();
+    this.scene.add(rocks);
+
+    if (this.isLowMemoryMobile) {
+      // Solid low-poly bushes on PowerVR/budget mobile (avoids alphaTest discard killing TBDR HSR!)
+      const bushGeo = new THREE.DodecahedronGeometry(0.68, 0);
+      const bushMat = new THREE.MeshStandardMaterial({ color: 0x457933, roughness: 0.88 });
+      const bushes = new THREE.InstancedMesh(bushGeo, bushMat, CITY_TREES.length);
+      for (let i = 0; i < CITY_TREES.length; i++) {
+        const t = CITY_TREES[i];
+        const ty = groundHeightAt(t.x, t.z);
+        _scale.set(1.15, 0.72, 1.15);
+        _vecA.set(t.x + 0.9, ty + 0.42, t.z + 0.5);
+        _quat.setFromEuler(_euler.set(0, i * 0.7, 0));
+        _mat4.compose(_vecA, _quat, _scale);
+        bushes.setMatrixAt(i, _mat4);
+      }
+      bushes.instanceMatrix.needsUpdate = true;
+      bushes.computeBoundingSphere();
+      this.scene.add(bushes);
+    } else {
+      // Alpha-mapped serrated leaf cutout shrubs around city tree trunks (alphaTest!)
+      const shrubCardGeo = new THREE.PlaneGeometry(2.2, 1.5);
+      const shrubMat = new THREE.MeshStandardMaterial({
+        color: 0x4c8236,
+        alphaMap: this.textures.foliageAlpha,
+        alphaTest: 0.45,
+        side: THREE.DoubleSide,
+        roughness: 0.82,
+      });
+      const shrubCount = CITY_TREES.length * 2;
+      const shrubs = new THREE.InstancedMesh(shrubCardGeo, shrubMat, shrubCount);
+      for (let i = 0; i < CITY_TREES.length; i++) {
+        const t = CITY_TREES[i];
+        const ty = groundHeightAt(t.x, t.z);
+        _scale.set(1, 1, 1);
+        _vecA.set(t.x + 0.9, ty + 0.65, t.z + 0.5);
+        _quat.setFromEuler(_euler.set(0, i * 0.7, 0));
+        _mat4.compose(_vecA, _quat, _scale);
+        shrubs.setMatrixAt(i * 2, _mat4);
+        _quat.setFromEuler(_euler.set(0, i * 0.7 + Math.PI * 0.5, 0));
+        _mat4.compose(_vecA, _quat, _scale);
+        shrubs.setMatrixAt(i * 2 + 1, _mat4);
+      }
+      shrubs.instanceMatrix.needsUpdate = true;
+      shrubs.computeBoundingSphere();
+      this.scene.add(shrubs);
+    }
   }
 
   private buildPickupsAndBeacons(): void {
@@ -1778,6 +2326,12 @@ export class PuneGameEngine {
         return createRoyalEnfieldMotorcycle(this.textures, { includeDriver });
       case 'sportscar':
         return createSportsCar(this.textures, { includeDriver });
+      case 'luxury_sedan':
+        return createLuxurySedan(this.textures, { includeDriver });
+      case 'luxury_suv':
+        return createLuxurySuv(this.textures, { includeDriver });
+      case 'tractor':
+        return createTractor(this.textures, { includeDriver });
       case 'tempo':
         return createPickupTempo(this.textures, { includeDriver });
       case 'bus':
@@ -1794,6 +2348,7 @@ export class PuneGameEngine {
     this.drivableVehicles.clear();
     for (const spawn of PARKED_VEHICLES) {
       const rig = this.createVehicleRig(spawn.kind, true);
+      enforceVehiclePbrStandards(rig.group, !this.isLowMemoryMobile);
       const state = createInitialVehicle(spawn.x, spawn.z, spawn.heading);
       rig.group.position.set(state.x, state.y, state.z);
       rig.group.rotation.y = state.heading;
@@ -1835,6 +2390,7 @@ export class PuneGameEngine {
             ? createPuneTaxi(this.textures, { includeDriver: true })
             : createAutoRickshaw(this.textures, { bodyColor: 0xe6a800 });
         const grp = model.group;
+        enforceVehiclePbrStandards(grp, !this.isLowMemoryMobile);
         this.scene.add(grp);
         this.traffic.push({
           group: grp,
@@ -1883,6 +2439,11 @@ export class PuneGameEngine {
     }
     this.particleMesh.instanceMatrix.needsUpdate = true;
     this.scene.add(this.particleMesh);
+
+    // GPU-driven vertex-shader particles for radial footstep water-drop rings & rear tire spray!
+    this.gpuParticles = new GpuParticleSystem(this.isLowMemoryMobile ? 220 : 768);
+    this.gpuParticles.setPixelRatio(this.renderer.getPixelRatio());
+    this.scene.add(this.gpuParticles.points);
   }
 
   private spawnBurst(x: number, y: number, z: number, count: number, colorHex: number, speed = 5): void {
@@ -2088,8 +2649,31 @@ export class PuneGameEngine {
   };
 
   private renderScene(): void {
-    if (this.composer && !this.isSoftwareGl) {
-      this.composer.render();
+    if (this.postPipeline && !this.isSoftwareGl) {
+      const p = TIME_PRESETS[this.timeOfDay];
+      const sunDir = _vecB.set(this.currentSunPos[0], this.currentSunPos[1], this.currentSunPos[2]).normalize();
+      const heroX = this.playerMode === 'walking' ? this.walker.x : this.vehicle.x;
+      const heroY = (this.playerMode === 'walking' ? this.walker.y : this.vehicle.y) + 1.0;
+      const heroZ = this.playerMode === 'walking' ? this.walker.z : this.vehicle.z;
+      const speedRatio =
+        this.playerMode === 'walking'
+          ? Math.min(1, Math.abs(this.walker.speed) / 10)
+          : Math.min(1, Math.abs(this.vehicle.speed) / 28);
+      this.postPipeline.renderFrame({
+        sunWorldDir: sunDir,
+        sunColor: _color.set(p.sunColor),
+        volumetricStrength: this.timeOfDay === 'morning' ? 0.56 : this.timeOfDay === 'golden' ? 0.42 : 0.14,
+        bloomStrength: p.lampsOn ? 0.42 : 0.28,
+        exposure: p.exposure,
+        heroWorldPos: _vecA.set(heroX, heroY, heroZ),
+        heroRadiusUv: this.playerMode === 'walking' ? 0.13 : 0.19,
+        motionStrength: 0.26 + speedRatio * 0.52,
+        hiddenDuringMirror: [...this.roadMeshes, this.brakeGlowDecal],
+        enablePlanarMirror: true,
+        onMirrorUpdated: (mirrorMatrix) => {
+          this.roadReflectionUniforms.uMirrorMatrix.value.copy(mirrorMatrix);
+        },
+      });
     } else {
       this.renderer.render(this.scene, this.camera);
     }
@@ -2100,13 +2684,12 @@ export class PuneGameEngine {
     const h = Math.max(1, this.container.clientHeight || window.innerHeight);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
-    const maxDpr = this.isSoftwareGl ? 1 : this.isLowMemoryMobile ? 1.25 : 2;
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, maxDpr));
+    const maxDpr = this.isSoftwareGl ? 1 : this.isLowTierGpu ? 0.85 : this.isLowMemoryMobile ? 1.0 : 2;
+    const dpr = Math.min(window.devicePixelRatio || 1, maxDpr);
+    this.renderer.setPixelRatio(dpr);
     this.renderer.setSize(w, h);
-    if (this.composer) {
-      this.composer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-      this.composer.setSize(w, h);
-    }
+    this.gpuParticles?.setPixelRatio(dpr);
+    this.postPipeline?.resize(w, h);
     this.renderScene();
   };
 
@@ -2251,53 +2834,156 @@ export class PuneGameEngine {
             }
           }
 
-          // Village character subtle breathing + articulated walk / crouch / jump pose
-          this.walkerRig.torsoMesh.scale.y = 1 + Math.sin(this.elapsedClock * 2.0) * 0.015;
-          const moving = Math.abs(this.walker.speed) > 0.28;
-          const crouchFactor = this.walker.crouching ? 1 : 0;
-          const crouchDrop = crouchFactor * -0.26;
+          // Realistic human gait biomechanics: smooth speed blend, swing knee tuck, heel-strike/toe-off ankle pitch, pelvic vault & counter-rotation
+          this.walkerRig.torsoMesh.scale.y = 1 + Math.sin(this.elapsedClock * 2.0) * 0.013;
+          const absWalkSpeed = Math.abs(this.walker.speed);
+          const targetWalk = this.walker.grounded && absWalkSpeed > 0.25 ? Math.min(1, absWalkSpeed / 3.8) : 0;
+          const targetCrouch = this.walker.crouching ? 1 : 0;
+          const blendLerp = 1 - Math.exp(-11 * dt);
+          this.walkBlend += (targetWalk - this.walkBlend) * blendLerp;
+          this.crouchBlend += (targetCrouch - this.crouchBlend) * blendLerp;
+
+          const wf = this.walkBlend;
+          const cf = this.crouchBlend;
+          const sprintFactor = Math.max(0, Math.min(1, (absWalkSpeed - 4.6) / 3.8)) * wf * (1 - cf);
+          const crouchDrop = cf * -0.14;
+          const relax = 1 - Math.exp(-12 * dt);
 
           if (!this.walker.grounded) {
-            this.walkerRig.leftLeg.rotation.x = -0.45;
-            this.walkerRig.rightLeg.rotation.x = 0.28;
-            this.walkerRig.leftShin.rotation.x = 0.85;
-            this.walkerRig.rightShin.rotation.x = 0.35;
-            this.walkerRig.leftArm.rotation.x = -0.85;
-            this.walkerRig.rightArm.rotation.x = -0.85;
-            this.walkerRig.leftForearm.rotation.x = -0.45;
-            this.walkerRig.rightForearm.rotation.x = -0.45;
-            this.walkerRig.bodyGroup.position.y = 0.04;
-          } else if (moving) {
-            const amp = Math.min(1, Math.abs(this.walker.speed) / 4.2);
-            const swing = Math.sin(this.walker.stridePhase) * amp * (this.walker.crouching ? 0.42 : 0.65);
-            const crouchHipBend = crouchFactor * -0.52;
-            const crouchKneeBend = crouchFactor * 0.92;
-            this.walkerRig.leftLeg.rotation.x = swing + crouchHipBend;
-            this.walkerRig.rightLeg.rotation.x = -swing + crouchHipBend;
-            this.walkerRig.leftShin.rotation.x = Math.max(0, -Math.sin(this.walker.stridePhase) * 0.62 * amp) + 0.08 + crouchKneeBend;
-            this.walkerRig.rightShin.rotation.x = Math.max(0, Math.sin(this.walker.stridePhase) * 0.62 * amp) + 0.08 + crouchKneeBend;
-            this.walkerRig.leftArm.rotation.x = -swing * 0.8;
-            this.walkerRig.rightArm.rotation.x = swing * 0.8;
-            this.walkerRig.leftForearm.rotation.x = -0.25 - Math.max(0, swing) * 0.45;
-            this.walkerRig.rightForearm.rotation.x = -0.25 - Math.max(0, -swing) * 0.45;
-            this.walkerRig.bodyGroup.position.y =
-              crouchDrop + Math.abs(Math.sin(this.walker.stridePhase)) * amp * (this.walker.crouching ? 0.02 : 0.04);
+            this.walkerRig.hipsGroup.rotation.x += (0 - this.walkerRig.hipsGroup.rotation.x) * relax;
+            this.walkerRig.hipsGroup.rotation.y += (0 - this.walkerRig.hipsGroup.rotation.y) * relax;
+            this.walkerRig.hipsGroup.rotation.z += (0 - this.walkerRig.hipsGroup.rotation.z) * relax;
+            this.walkerRig.spineGroup.rotation.x += (0.16 - this.walkerRig.spineGroup.rotation.x) * relax;
+            this.walkerRig.spineGroup.rotation.y += (0 - this.walkerRig.spineGroup.rotation.y) * relax;
+            this.walkerRig.spineGroup.rotation.z += (0 - this.walkerRig.spineGroup.rotation.z) * relax;
+            this.walkerRig.headGroup.rotation.x += (-0.12 - this.walkerRig.headGroup.rotation.x) * relax;
+            this.walkerRig.leftLeg.rotation.x += (-0.58 - this.walkerRig.leftLeg.rotation.x) * relax;
+            this.walkerRig.rightLeg.rotation.x += (0.28 - this.walkerRig.rightLeg.rotation.x) * relax;
+            this.walkerRig.leftShin.rotation.x += (0.96 - this.walkerRig.leftShin.rotation.x) * relax;
+            this.walkerRig.rightShin.rotation.x += (0.36 - this.walkerRig.rightShin.rotation.x) * relax;
+            this.walkerRig.leftFoot.rotation.x += (0.22 - this.walkerRig.leftFoot.rotation.x) * relax;
+            this.walkerRig.rightFoot.rotation.x += (0.28 - this.walkerRig.rightFoot.rotation.x) * relax;
+            this.walkerRig.leftArm.rotation.x += (-0.92 - this.walkerRig.leftArm.rotation.x) * relax;
+            this.walkerRig.rightArm.rotation.x += (-0.58 - this.walkerRig.rightArm.rotation.x) * relax;
+            this.walkerRig.leftArm.rotation.z += (-0.18 - this.walkerRig.leftArm.rotation.z) * relax;
+            this.walkerRig.rightArm.rotation.z += (0.18 - this.walkerRig.rightArm.rotation.z) * relax;
+            this.walkerRig.leftForearm.rotation.x += (-0.45 - this.walkerRig.leftForearm.rotation.x) * relax;
+            this.walkerRig.rightForearm.rotation.x += (-0.52 - this.walkerRig.rightForearm.rotation.x) * relax;
+            this.walkerRig.bodyGroup.position.y += (0.04 - this.walkerRig.bodyGroup.position.y) * relax;
           } else {
-            const relax = Math.exp(-10 * dt);
-            const targetHip = crouchFactor * -0.55;
-            const targetKnee = crouchFactor * 1.02;
-            this.walkerRig.leftLeg.rotation.x += (targetHip - this.walkerRig.leftLeg.rotation.x) * (1 - relax);
-            this.walkerRig.rightLeg.rotation.x += (targetHip - this.walkerRig.rightLeg.rotation.x) * (1 - relax);
-            this.walkerRig.leftShin.rotation.x += (targetKnee - this.walkerRig.leftShin.rotation.x) * (1 - relax);
-            this.walkerRig.rightShin.rotation.x += (targetKnee - this.walkerRig.rightShin.rotation.x) * (1 - relax);
-            this.walkerRig.leftArm.rotation.x = Math.sin(this.elapsedClock * 1.5) * 0.03;
-            this.walkerRig.rightArm.rotation.x = -Math.sin(this.elapsedClock * 1.5) * 0.03;
-            this.walkerRig.leftForearm.rotation.x = crouchFactor ? -0.35 : -0.14;
-            this.walkerRig.rightForearm.rotation.x = crouchFactor ? -0.35 : -0.14;
-            this.walkerRig.bodyGroup.position.y += (crouchDrop - this.walkerRig.bodyGroup.position.y) * (1 - relax);
+            const pL = this.walker.stridePhase;
+            const pR = pL + Math.PI;
+            const dirSign = this.walker.speed < -0.1 ? -1 : 1;
+
+            const hipAmp = (0.48 + sprintFactor * 0.28) * (1 - cf * 0.34);
+            const kneeSwingAmp = 0.72 + sprintFactor * 0.34;
+            const armAmp = 0.44 + sprintFactor * 0.42;
+
+            // Idle relaxed contrapposto baseline
+            const idleLeftHip = cf ? -0.68 : -0.05;
+            const idleRightHip = cf ? -0.62 : 0.04;
+            const idleLeftKnee = cf ? 1.24 : 0.08;
+            const idleRightKnee = cf ? 1.18 : 0.03;
+            const idleSpineX = cf ? 0.36 : 0.02 + Math.sin(this.elapsedClock * 2.0) * 0.01;
+            const idleSpineY = cf ? 0 : 0.045;
+            const idleSpineZ = cf ? 0 : -0.018;
+            const idleHipY = cf ? 0 : -0.045;
+            const idleHipZ = cf ? 0 : 0.022;
+            const idleHeadX = cf ? -0.26 : -0.015;
+            const idleHeadY = cf ? 0 : Math.sin(this.elapsedClock * 0.65) * 0.05;
+            const idleArmL = -0.05 + Math.sin(this.elapsedClock * 1.5) * 0.022;
+            const idleArmR = -0.05 - Math.sin(this.elapsedClock * 1.5) * 0.022;
+            const idleForearm = cf ? -0.44 : -0.25;
+
+            // Active walk / sprint gait components (a=0 swing clearance, pi/2 heel strike, pi mid-stance, 3pi/2 toe-off)
+            const walkLeftHip = -hipAmp * Math.sin(pL) * dirSign - 0.04 - cf * 0.66;
+            const walkRightHip = -hipAmp * Math.sin(pR) * dirSign - 0.04 - cf * 0.66;
+
+            const walkLeftKnee =
+              0.08 +
+              cf * 1.18 +
+              Math.max(0, Math.cos(pL * dirSign + 0.32)) * kneeSwingAmp +
+              Math.max(0, -Math.cos(pL)) * 0.12;
+            const walkRightKnee =
+              0.08 +
+              cf * 1.18 +
+              Math.max(0, Math.cos(pR * dirSign + 0.32)) * kneeSwingAmp +
+              Math.max(0, -Math.cos(pR)) * 0.12;
+
+            // Ankle pitch: heel-strike dorsiflexion (toes up < 0), toe-off push (down > 0), swing clearance
+            const walkLeftFoot =
+              -Math.sin(pL) * dirSign * (0.28 + sprintFactor * 0.12) -
+              Math.max(0, Math.cos(pL * dirSign + 0.3)) * 0.12;
+            const walkRightFoot =
+              -Math.sin(pR) * dirSign * (0.28 + sprintFactor * 0.12) -
+              Math.max(0, Math.cos(pR * dirSign + 0.3)) * 0.12;
+
+            // Opposite arm-leg counter-swing with natural elbow follow-through lag
+            const walkLeftArm = armAmp * Math.sin(pL) * dirSign - 0.04;
+            const walkRightArm = armAmp * Math.sin(pR) * dirSign - 0.04;
+            const walkLeftForearm =
+              -0.24 - cf * 0.22 - Math.max(0, -Math.sin(pL * dirSign - 0.35)) * (0.34 + sprintFactor * 0.44);
+            const walkRightForearm =
+              -0.24 - cf * 0.22 - Math.max(0, -Math.sin(pR * dirSign - 0.35)) * (0.34 + sprintFactor * 0.44);
+
+            // Pelvis twists toward swinging leg while upper torso counter-rotates & leans smoothly into stride
+            const walkHipY = Math.sin(pL) * (0.075 + sprintFactor * 0.04);
+            const walkHipZ = Math.cos(pL) * 0.036;
+            const walkSpineX = cf * 0.34 + 0.065 + sprintFactor * 0.14;
+            const walkSpineY = -Math.sin(pL) * (0.11 + sprintFactor * 0.055);
+            const walkSpineZ = -Math.cos(pL) * 0.024;
+            const walkHeadX = -(walkSpineX * 0.72);
+            const walkHeadY = Math.sin(pL) * 0.032;
+
+            // Vertical COM vaults up over mid-stance (cos(2*phase) = +1) & drops softly at heel strike
+            const walkBodyY = crouchDrop + (Math.cos(2 * pL) - 0.18) * (0.022 + sprintFactor * 0.02);
+
+            this.walkerRig.hipsGroup.rotation.x = cf * 0.04 * wf;
+            this.walkerRig.hipsGroup.rotation.y = idleHipY + (walkHipY - idleHipY) * wf;
+            this.walkerRig.hipsGroup.rotation.z = idleHipZ + (walkHipZ - idleHipZ) * wf;
+            this.walkerRig.spineGroup.rotation.x = idleSpineX + (walkSpineX - idleSpineX) * wf;
+            this.walkerRig.spineGroup.rotation.y = idleSpineY + (walkSpineY - idleSpineY) * wf;
+            this.walkerRig.spineGroup.rotation.z = idleSpineZ + (walkSpineZ - idleSpineZ) * wf;
+            this.walkerRig.headGroup.rotation.x = idleHeadX + (walkHeadX - idleHeadX) * wf;
+            this.walkerRig.headGroup.rotation.y = idleHeadY + (walkHeadY - idleHeadY) * wf;
+
+            this.walkerRig.leftLeg.rotation.x = idleLeftHip + (walkLeftHip - idleLeftHip) * wf;
+            this.walkerRig.rightLeg.rotation.x = idleRightHip + (walkRightHip - idleRightHip) * wf;
+            this.walkerRig.leftShin.rotation.x = idleLeftKnee + (walkLeftKnee - idleLeftKnee) * wf;
+            this.walkerRig.rightShin.rotation.x = idleRightKnee + (walkRightKnee - idleRightKnee) * wf;
+            this.walkerRig.leftFoot.rotation.x = walkLeftFoot * wf;
+            this.walkerRig.rightFoot.rotation.x = walkRightFoot * wf;
+
+            this.walkerRig.leftArm.rotation.x = idleArmL + (walkLeftArm - idleArmL) * wf;
+            this.walkerRig.rightArm.rotation.x = idleArmR + (walkRightArm - idleArmR) * wf;
+            this.walkerRig.leftArm.rotation.z = -0.135 + sprintFactor * 0.045;
+            this.walkerRig.rightArm.rotation.z = 0.135 - sprintFactor * 0.045;
+            this.walkerRig.leftForearm.rotation.x = idleForearm + (walkLeftForearm - idleForearm) * wf;
+            this.walkerRig.rightForearm.rotation.x = idleForearm + (walkRightForearm - idleForearm) * wf;
+            this.walkerRig.bodyGroup.position.y = crouchDrop + (walkBodyY - crouchDrop) * wf;
           }
-          this.walkerRig.group.position.set(this.walker.x, this.walker.y, this.walker.z);
+          const visualWalkerY = Math.max(this.walker.y, getVisualRoadSurfaceY(this.walker.x, this.walker.z));
+          this.walkerRig.group.position.set(this.walker.x, visualWalkerY, this.walker.z);
           this.walkerRig.group.rotation.y = this.walker.heading;
+
+          // Emit GPU radial ring of water drops on every foot strike!
+          if (this.walker.grounded && absWalkSpeed > 0.65 && this.gpuParticles) {
+            const halfIndex = Math.floor((this.walker.stridePhase + Math.PI * 0.5) / Math.PI);
+            if (halfIndex !== this.lastFootHalfIndex) {
+              this.lastFootHalfIndex = halfIndex;
+              const isLeft = Math.abs(halfIndex % 2) === 0;
+              const sideX = Math.cos(this.walker.heading) * (isLeft ? -0.17 : 0.17);
+              const sideZ = -Math.sin(this.walker.heading) * (isLeft ? -0.17 : 0.17);
+              const sprint = absWalkSpeed > 4.6;
+              this.gpuParticles.emitFootstepRing(
+                this.walker.x + sideX,
+                visualWalkerY + 0.02,
+                this.walker.z + sideZ,
+                this.elapsedClock,
+                sprint
+              );
+            }
+          }
         } else {
           const stepRes = stepVehicle(this.vehicle, input, dt, undefined, this.activeVehicleKind);
 
@@ -2433,9 +3119,11 @@ export class PuneGameEngine {
       r.bodyTilt.rotation.z = s.roll;
       r.frontFork.rotation.y = s.steerAngle;
       if (r.driverRig) {
+        r.driverRig.spineGroup.rotation.y = -s.steerAngle * 0.18;
+        r.driverRig.spineGroup.rotation.z = s.roll * 0.32;
         r.driverRig.headGroup.rotation.y = s.steerAngle * 0.45;
-        r.driverRig.bodyGroup.rotation.z = s.roll * 0.55;
-        r.driverRig.torsoMesh.scale.y = 1 + Math.sin(this.elapsedClock * 2.0) * 0.015;
+        r.driverRig.bodyGroup.rotation.z = s.roll * 0.42;
+        r.driverRig.torsoMesh.scale.y = 1 + Math.sin(this.elapsedClock * 2.0) * 0.014;
       }
       for (const w of r.wheels) {
         w.rotation.x = -s.wheelSpin;
@@ -2445,8 +3133,57 @@ export class PuneGameEngine {
           ? 0.72 + Math.sin(this.elapsedClock * 35) * 0.2
           : 0;
       r.tailLightMat.emissiveIntensity =
-        isActive && this.playerMode === 'driving' && braking ? 2.6 : 0.45;
+        isActive && this.playerMode === 'driving' && braking ? 4.2 : 0.55;
     }
+
+    // Brake light red glow lighting the asphalt road behind the active vehicle!
+    const activeBrake = this.playerMode === 'driving' && braking;
+    const fxB = -Math.sin(this.vehicle.heading);
+    const fzB = -Math.cos(this.vehicle.heading);
+    const rearOff =
+      this.activeVehicleKind === 'bus' ? 4.1 :
+      this.activeVehicleKind === 'luxury_sedan' || this.activeVehicleKind === 'luxury_suv' ? 2.7 :
+      this.activeVehicleKind === 'sportscar' || this.activeVehicleKind === 'tempo' ? 2.4 :
+      this.activeVehicleKind === 'tractor' ? 1.55 : 1.75;
+    const brx = this.vehicle.x - fxB * rearOff;
+    const brz = this.vehicle.z - fzB * rearOff;
+    if (this.brakeRoadLight) {
+      this.brakeRoadLight.position.set(brx, this.vehicle.y + 0.72, brz);
+      this.brakeRoadLight.intensity = activeBrake ? 9.5 : 0;
+    }
+    this.brakeGlowDecal.position.set(brx - fxB * 1.4, Math.max(this.vehicle.y, getVisualRoadSurfaceY(brx, brz)) + 0.04, brz - fzB * 1.4);
+    this.brakeGlowDecal.rotation.y = this.vehicle.heading;
+    this.brakeGlowMat.opacity = activeBrake ? 0.52 : 0;
+
+    // Emit GPU rear tire spray mist plumes while driving over damp asphalt!
+    if (this.playerMode === 'driving' && this.gpuParticles && Math.abs(this.vehicle.speed) > 3.2) {
+      this.tireSprayAccum += dt;
+      const sprayInterval = this.isLowMemoryMobile ? 0.075 : 0.04;
+      if (this.tireSprayAccum >= sprayInterval) {
+        this.tireSprayAccum = 0;
+        const rx = Math.cos(this.vehicle.heading);
+        const rz = -Math.sin(this.vehicle.heading);
+        const wheelHalf =
+          this.activeVehicleKind === 'bus' ? 1.05 :
+          this.activeVehicleKind === 'tractor' ? 0.92 :
+          this.activeVehicleKind === 'luxury_sedan' || this.activeVehicleKind === 'luxury_suv' ? 0.88 :
+          this.activeVehicleKind === 'scooter' || this.activeVehicleKind === 'motorcycle' ? 0.14 : 0.72;
+        const roadY = Math.max(this.vehicle.y, getVisualRoadSurfaceY(brx, brz));
+        for (const side of [-1, 1]) {
+          this.gpuParticles.emitTireSpray(
+            brx + rx * side * wheelHalf,
+            roadY + 0.08,
+            brz + rz * side * wheelHalf,
+            fxB,
+            fzB,
+            Math.abs(this.vehicle.speed),
+            this.elapsedClock,
+            this.vehicle.drifting
+          );
+        }
+      }
+    }
+    this.gpuParticles?.update(this.elapsedClock);
 
     // Update active vehicle headlight beam transform
     this.updateHeadlightVisuals();
@@ -2456,10 +3193,16 @@ export class PuneGameEngine {
       const noseOffset =
         this.activeVehicleKind === 'bus'
           ? 3.85
+          : this.activeVehicleKind === 'luxury_sedan' || this.activeVehicleKind === 'luxury_suv'
+          ? 2.45
           : this.activeVehicleKind === 'sportscar' || this.activeVehicleKind === 'tempo'
           ? 2.15
+          : this.activeVehicleKind === 'tractor'
+          ? 1.38
           : 1.55;
-      const lampY = this.vehicle.y + (this.activeVehicleKind === 'bus' ? 0.95 : 0.75);
+      const lampY =
+        this.vehicle.y +
+        (this.activeVehicleKind === 'bus' || this.activeVehicleKind === 'tractor' ? 1.15 : 0.75);
       const sx = this.vehicle.x + fx * noseOffset;
       const sz = this.vehicle.z + fz * noseOffset;
       this.headlightSpot.position.set(sx, lampY, sz);
@@ -2474,8 +3217,6 @@ export class PuneGameEngine {
   }
 
   private updateCamera(dt: number): void {
-    const damp = 1 - Math.exp(-8.5 * dt);
-
     if (this.run.phase === 'title') {
       this.titleAngle += dt * 0.14;
       const orbitR = 38;
@@ -2483,14 +3224,15 @@ export class PuneGameEngine {
       const cz = -4 + Math.cos(this.titleAngle) * (orbitR * 0.85);
       _vecA.set(cx, 17 + Math.sin(this.titleAngle * 2) * 2.2, cz);
       _vecB.set(0, 3.6, -12);
-      this.camPos.lerp(_vecA, Math.min(1, dt * 1.4));
-      this.camLook.lerp(_vecB, Math.min(1, dt * 1.6));
+      const tAlpha = 1 - Math.exp(-2.2 * dt);
+      this.camPos.lerp(_vecA, tAlpha);
+      this.camLook.lerp(_vecB, tAlpha);
       this.camera.position.copy(this.camPos);
       this.camera.lookAt(this.camLook);
       return;
     }
 
-    if (this.sunLight) {
+    if (this.sunLight && !this.isLowTierGpu) {
       const targetX = this.playerMode === 'walking' ? this.walker.x : this.vehicle.x;
       const targetZ = this.playerMode === 'walking' ? this.walker.z : this.vehicle.z;
       const qx = Math.round(targetX / 1.5) * 1.5;
@@ -2504,12 +3246,26 @@ export class PuneGameEngine {
       this.sunLight.target.updateMatrixWorld();
     }
 
+    // Smooth pitch & pinch zoom across both walking and driving for silky Android touch feel
+    const ctrlAlpha = 1 - Math.exp(-11 * dt);
+    this.smoothOrbitPitch += (this.orbitPitch - this.smoothOrbitPitch) * ctrlAlpha;
+    this.smoothOrbitDistScale += (this.orbitDistScale - this.smoothOrbitDistScale) * ctrlAlpha;
+
     if (this.playerMode === 'walking') {
       const ceiling = getInteriorCeilingHeight(this.walker.x, this.walker.z);
-      const yaw = this.walkOrbitYaw;
+      if (this.snapCamera) {
+        this.smoothWalkYaw = this.walkOrbitYaw;
+      } else {
+        const yawDelta = normalizeAngle(this.walkOrbitYaw - this.smoothWalkYaw);
+        this.smoothWalkYaw = normalizeAngle(this.smoothWalkYaw + yawDelta * (1 - Math.exp(-14 * dt)));
+      }
+      const yaw = this.smoothWalkYaw;
       const rawDist = this.cameraMode === 'high' ? 8.0 : this.cameraMode === 'hood' ? 3.1 : 4.8;
-      const dist = ceiling !== null ? Math.min(rawDist * this.orbitDistScale, 3.2) : rawDist * this.orbitDistScale;
-      const rawPitch = this.cameraMode === 'high' ? Math.max(this.orbitPitch, 0.52) : this.orbitPitch;
+      const targetDist =
+        ceiling !== null ? Math.min(rawDist * this.smoothOrbitDistScale, 3.2) : rawDist * this.smoothOrbitDistScale;
+      this.smoothCamDist += (targetDist - this.smoothCamDist) * (this.snapCamera ? 1 : ctrlAlpha);
+      const dist = this.smoothCamDist;
+      const rawPitch = this.cameraMode === 'high' ? Math.max(this.smoothOrbitPitch, 0.52) : this.smoothOrbitPitch;
       const pitch = ceiling !== null ? Math.min(rawPitch, 0.22) : rawPitch;
       const cosP = Math.cos(pitch);
       const cx = this.walker.x + Math.sin(yaw) * cosP * dist;
@@ -2529,9 +3285,8 @@ export class PuneGameEngine {
         this.camLook.copy(_vecB);
         this.snapCamera = false;
       } else {
-        const orbitAlpha = 1 - Math.exp(-14 * dt);
-        this.camPos.lerp(_vecA, orbitAlpha);
-        this.camLook.lerp(_vecB, orbitAlpha);
+        this.camPos.lerp(_vecA, 1 - Math.exp(-9.5 * dt));
+        this.camLook.lerp(_vecB, 1 - Math.exp(-13.5 * dt));
       }
       this.camera.position.copy(this.camPos);
       this.camera.lookAt(this.camLook);
@@ -2541,27 +3296,42 @@ export class PuneGameEngine {
     if (this.orbitIdleTimer > 0) {
       this.orbitIdleTimer -= dt;
     } else if (Math.abs(this.vehicle.speed) > 3.5 && Math.abs(this.orbitYawOffset) > 0.001) {
-      this.orbitYawOffset *= Math.exp(-1.5 * dt);
+      this.orbitYawOffset *= Math.exp(-2.2 * dt);
     }
 
     const interiorCeiling = getInteriorCeilingHeight(this.vehicle.x, this.vehicle.z);
     const useHood = this.cameraMode === 'hood' && Math.abs(this.orbitYawOffset) < 0.08;
     if (useHood) {
+      this.smoothCamYaw = this.vehicle.heading;
       const fx = -Math.sin(this.vehicle.heading);
       const fz = -Math.cos(this.vehicle.heading);
       _vecA.set(this.vehicle.x + fx * 0.35, this.vehicle.y + 1.85, this.vehicle.z + fz * 0.35);
       _vecB.set(this.vehicle.x + fx * 18, this.vehicle.y + 1.5, this.vehicle.z + fz * 18);
     } else {
-      const yaw = this.vehicle.heading + this.orbitYawOffset;
+      // Shortest-angle sweeping chase yaw so turns & drifts glide smoothly without snapping!
+      const isDragging = this.activePointers.size > 0;
+      const targetYaw = normalizeAngle(this.vehicle.heading + this.orbitYawOffset);
+      if (this.snapCamera) {
+        this.smoothCamYaw = targetYaw;
+      } else {
+        const yawRate = isDragging ? 14 : Math.abs(this.vehicle.speed) > 1.5 ? 6.2 : 4.2;
+        const yawDelta = normalizeAngle(targetYaw - this.smoothCamYaw);
+        this.smoothCamYaw = normalizeAngle(this.smoothCamYaw + yawDelta * (1 - Math.exp(-yawRate * dt)));
+      }
+      const yaw = this.smoothCamYaw;
       const vehicleDistPad =
         this.activeVehicleKind === 'bus' ? 4.4 : this.activeVehicleKind === 'tempo' ? 1.4 : 0;
       const baseDist =
         (this.cameraMode === 'high'
           ? 19.5
-          : 9.4 + Math.min(2.4, Math.abs(this.vehicle.speed) * 0.07)) + vehicleDistPad;
-      const dist =
-        interiorCeiling !== null ? Math.min(baseDist * this.orbitDistScale, 5.2) : baseDist * this.orbitDistScale;
-      const rawPitch = this.cameraMode === 'high' ? Math.max(this.orbitPitch, 0.62) : this.orbitPitch;
+          : 9.4 + Math.min(2.6, Math.abs(this.vehicle.speed) * 0.08)) + vehicleDistPad;
+      const targetDist =
+        interiorCeiling !== null
+          ? Math.min(baseDist * this.smoothOrbitDistScale, 5.2)
+          : baseDist * this.smoothOrbitDistScale;
+      this.smoothCamDist += (targetDist - this.smoothCamDist) * (this.snapCamera ? 1 : 1 - Math.exp(-6.5 * dt));
+      const dist = this.smoothCamDist;
+      const rawPitch = this.cameraMode === 'high' ? Math.max(this.smoothOrbitPitch, 0.62) : this.smoothOrbitPitch;
       const pitch = interiorCeiling !== null ? Math.min(rawPitch, 0.2) : rawPitch;
       const cosP = Math.cos(pitch);
       const cx = this.vehicle.x + Math.sin(yaw) * cosP * dist;
@@ -2574,7 +3344,7 @@ export class PuneGameEngine {
         cy = Math.min(cy, this.vehicle.y + interiorCeiling - 0.5);
       }
       _vecA.set(cx, cy, cz);
-      const lookAhead = Math.abs(this.orbitYawOffset) < 0.25 ? 3.5 : 0.4;
+      const lookAhead = Math.abs(this.orbitYawOffset) < 0.25 ? 3.8 + Math.min(2.0, Math.abs(this.vehicle.speed) * 0.06) : 0.4;
       const fx = -Math.sin(yaw);
       const fz = -Math.cos(yaw);
       _vecB.set(this.vehicle.x + fx * lookAhead, this.vehicle.y + 1.35, this.vehicle.z + fz * lookAhead);
@@ -2585,9 +3355,11 @@ export class PuneGameEngine {
       this.camLook.copy(_vecB);
       this.snapCamera = false;
     } else {
-      const followAlpha = useHood ? 1 - Math.exp(-16 * dt) : damp;
-      this.camPos.lerp(_vecA, followAlpha);
-      this.camLook.lerp(_vecB, followAlpha);
+      // Look target tracks slightly crisper than camera position for cinema-smooth chase framing
+      const posAlpha = useHood ? 1 - Math.exp(-18 * dt) : 1 - Math.exp(-7.4 * dt);
+      const lookAlpha = useHood ? 1 - Math.exp(-20 * dt) : 1 - Math.exp(-11.2 * dt);
+      this.camPos.lerp(_vecA, posAlpha);
+      this.camLook.lerp(_vecB, lookAlpha);
     }
 
     this.trauma = Math.max(0, this.trauma - dt * 1.9);
@@ -2598,9 +3370,10 @@ export class PuneGameEngine {
     this.camera.position.set(this.camPos.x + sx, this.camPos.y + sy, this.camPos.z);
     this.camera.lookAt(this.camLook);
 
-    const targetFov = this.vehicle.boosting ? 66 : 56;
-    if (Math.abs(this.camera.fov - targetFov) > 0.05) {
-      this.camera.fov += (targetFov - this.camera.fov) * Math.min(1, dt * 8);
+    const speedFovAdd = Math.min(4.5, Math.abs(this.vehicle.speed) * 0.14);
+    const targetFov = this.vehicle.boosting ? 66 : 56 + speedFovAdd;
+    if (Math.abs(this.camera.fov - targetFov) > 0.04) {
+      this.camera.fov += (targetFov - this.camera.fov) * (1 - Math.exp(-5.5 * dt));
       this.camera.updateProjectionMatrix();
     }
   }
@@ -2828,12 +3601,15 @@ export class PuneGameEngine {
       this.scheduleNextFrame(false);
       return;
     }
-    const dt = Math.min(Math.max(rawDt, 0.001), 0.05);
+    const clampedDt = Math.min(Math.max(rawDt, 0.001), 0.05);
+    this.smoothDt += (clampedDt - this.smoothDt) * 0.22;
+    const dt = this.smoothDt;
 
     this.stepSimulation(dt);
     this.renderScene();
 
-    if (now - this.lastMinimapPush >= 90) {
+    const minimapInterval = this.isLowMemoryMobile ? 145 : 90;
+    if (now - this.lastMinimapPush >= minimapInterval) {
       this.lastMinimapPush = now;
       this.renderMinimap();
     }
@@ -2857,7 +3633,9 @@ export class PuneGameEngine {
     this.renderer.domElement.removeEventListener('wheel', this.handleWheel);
     this.audio.dispose();
     this.textures.dispose();
-    this.composer?.dispose();
+    this.envTex?.dispose();
+    this.gpuParticles?.dispose();
+    this.postPipeline?.dispose();
     this.dustPoints?.geometry.dispose();
     this.renderer.dispose();
     if (this.renderer.domElement.parentNode === this.container) {

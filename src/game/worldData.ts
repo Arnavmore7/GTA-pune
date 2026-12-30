@@ -109,6 +109,9 @@ export type VehicleKind =
   | 'taxi'
   | 'motorcycle'
   | 'sportscar'
+  | 'luxury_sedan'
+  | 'luxury_suv'
+  | 'tractor'
   | 'tempo'
   | 'bus'
   | 'airport_cart';
@@ -186,6 +189,9 @@ export const PARKED_VEHICLES: ParkedVehicleSpawn[] = [
   { id: 'player-taxi', kind: 'taxi', label: 'Kali-Peeli Cab', x: 6.4, z: 5.8, heading: 0.36 },
   { id: 'player-motorcycle', kind: 'motorcycle', label: 'Royal Enfield Bullet', x: -13.5, z: 12, heading: -Math.PI / 2 },
   { id: 'player-sportscar', kind: 'sportscar', label: 'City Sports Car', x: 14.5, z: 12, heading: Math.PI / 2 },
+  { id: 'player-luxury-sedan', kind: 'luxury_sedan', label: 'Pune Luxury Saloon', x: 22.5, z: 12, heading: Math.PI / 2 },
+  { id: 'player-luxury-suv', kind: 'luxury_suv', label: 'Sahyadri Luxury SUV', x: -22.5, z: 12, heading: -Math.PI / 2 },
+  { id: 'player-tractor', kind: 'tractor', label: 'Swaraj Farm Tractor', x: -72, z: 82, heading: -Math.PI / 2 },
   { id: 'player-tempo', kind: 'tempo', label: 'Pickup Tempo', x: -164, z: -213, heading: 0 },
   { id: 'player-bus', kind: 'bus', label: 'PMPML City Bus', x: 36, z: -166, heading: Math.PI },
   { id: 'player-airport-cart', kind: 'airport_cart', label: 'Airport Utility Cart', x: 194, z: -215, heading: -Math.PI / 2 },
@@ -524,13 +530,20 @@ export const LANDMARKS: LandmarkDef[] = [
   },
 ];
 
-/** Modern Hinjewadi glass IT towers (rendered & collided from exact same specs) */
+/** Modern Hinjewadi, Baner, Kharadi WTC & Koregaon Park skyscrapers (rendered & collided from exact same specs) */
 export const IT_TOWERS: ModernTowerBlock[] = [
-  { x: -182, z: -158, w: 18, d: 16, h: 28, glassColor: '#3b6a8c', accentColor: '#e2e8f0' },
-  { x: -116, z: -154, w: 18, d: 16, h: 24, glassColor: '#2c5b7d', accentColor: '#cbd5e1' },
-  { x: -182, z: -92, w: 16, d: 22, h: 32, glassColor: '#285675', accentColor: '#94a3b8' },
-  { x: -116, z: -92, w: 16, d: 18, h: 22, glassColor: '#3f7699', accentColor: '#f1f5f9' },
-  { x: -182, z: -32, w: 15, d: 14, h: 18, glassColor: '#346180', accentColor: '#e2e8f0' },
+  { x: -182, z: -158, w: 18, d: 16, h: 40, glassColor: '#3b6a8c', accentColor: '#e2e8f0' },
+  { x: -116, z: -154, w: 18, d: 16, h: 36, glassColor: '#2c5b7d', accentColor: '#cbd5e1' },
+  { x: -182, z: -92, w: 16, d: 22, h: 46, glassColor: '#285675', accentColor: '#94a3b8' },
+  { x: -116, z: -92, w: 16, d: 18, h: 28, glassColor: '#3f7699', accentColor: '#f1f5f9' },
+  { x: -182, z: -32, w: 15, d: 14, h: 24, glassColor: '#346180', accentColor: '#e2e8f0' },
+  // Mega skyscrapers (tiered setback + rooftop helipad + beacon spire)
+  { x: -214, z: -158, w: 18, d: 18, h: 52, glassColor: '#1e4b6e', accentColor: '#e2e8f0' },
+  { x: -214, z: -92, w: 18, d: 18, h: 44, glassColor: '#255a7c', accentColor: '#cbd5e1' },
+  { x: -214, z: -22, w: 18, d: 18, h: 42, glassColor: '#2d637d', accentColor: '#f8fafc' },
+  { x: -182, z: -188, w: 18, d: 16, h: 48, glassColor: '#1d445f', accentColor: '#cbd5e1' },
+  { x: 206, z: -154, w: 18, d: 18, h: 56, glassColor: '#1c4f6b', accentColor: '#f1f5f9' },
+  { x: 214, z: -92, w: 16, d: 16, h: 48, glassColor: '#2a5f7a', accentColor: '#e2e8f0' },
 ];
 
 /** Traditional Pune wada buildings, homes & Camp market shops inside safe city blocks */

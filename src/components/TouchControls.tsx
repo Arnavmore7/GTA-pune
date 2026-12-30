@@ -275,7 +275,22 @@ function VehicleMountIcon({ kind }: { kind: VehicleKind }) {
       </svg>
     );
   }
-  if (kind === 'taxi' || kind === 'sportscar' || kind === 'airport_cart') {
+  if (kind === 'tractor') {
+    return (
+      <svg viewBox="0 0 24 24" className="w-6 h-6" fill="#f4b400" aria-hidden="true">
+        <circle cx="7.5" cy="15.5" r="4" />
+        <circle cx="17.5" cy="17" r="2.5" />
+        <path d="M5 10h6l1.5-4h2.5v4H19v4h-2.2a3.5 3.5 0 0 0-3.3 2H11a4.5 4.5 0 0 0-6-4V10zm11-4h1.5v3.5H16V6z" />
+      </svg>
+    );
+  }
+  if (
+    kind === 'taxi' ||
+    kind === 'sportscar' ||
+    kind === 'luxury_sedan' ||
+    kind === 'luxury_suv' ||
+    kind === 'airport_cart'
+  ) {
     return (
       <svg viewBox="0 0 24 24" className="w-6 h-6" fill="#f4b400" aria-hidden="true">
         <path d="M5 11l2-5h10l2 5v6h-1.5a2 2 0 0 1-4 0h-3a2 2 0 0 1-4 0H5v-6zm2.5-3.5L6.5 11h11l-1-3.5h-9z" />

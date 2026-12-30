@@ -41,6 +41,9 @@ const VEHICLE_SHORT_LABELS: Record<GameSnapshot['vehicleKind'], string> = {
   taxi: '[V] Cab',
   motorcycle: '[V] Bullet',
   sportscar: '[V] Sports',
+  luxury_sedan: '[V] Sedan',
+  luxury_suv: '[V] SUV',
+  tractor: '[V] Tractor',
   tempo: '[V] Tempo',
   bus: '[V] Bus',
   airport_cart: '[V] Cart',
@@ -425,7 +428,7 @@ export function GameHud({
                   onSwitchVehicle();
                 }}
                 data-testid="switch-vehicle-btn"
-                aria-label="Switch vehicle between all 8 Pune vehicles"
+                aria-label="Switch vehicle between all 11 Pune vehicles"
                 className="pointer-events-auto text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded bg-[#0f766e] text-[#fff7e6] hover:bg-[#118c82] cursor-pointer"
               >
                 {VEHICLE_SHORT_LABELS[snap.vehicleKind]}

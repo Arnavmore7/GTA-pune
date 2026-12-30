@@ -204,8 +204,8 @@ test('on-foot walker stops solidly at Shaniwar Wada gate pier without clipping',
   assert.ok(w.stridePhase > 0, 'Expected stride phase to advance while walking');
 });
 
-test('all 8 parked drivable vehicles spawn clear of solid colliders and move cleanly', () => {
-  assert.equal(PARKED_VEHICLES.length, 8);
+test('all 11 parked drivable vehicles spawn clear of solid colliders and move cleanly', () => {
+  assert.equal(PARKED_VEHICLES.length, 11);
   for (const pv of PARKED_VEHICLES) {
     const r = VEHICLE_SPECS[pv.kind].radius;
     for (const box of BOX_COLLIDERS) {

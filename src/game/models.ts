@@ -1,10 +1,168 @@
 import * as THREE from 'three';
 import type { ProceduralTextureSet } from './textures';
 import type { WadaBlock } from './worldData';
+import {
+  createMarathaArchSurroundGeometry,
+  createRoofFinialGeometry,
+  createWaterTankGeometry,
+} from './proceduralGeometry';
+
+// Shared cached procedural architectural geometries (reused across all Wada blocks)
+let _wadaArchGeo: THREE.ExtrudeGeometry | null = null;
+let _wadaFinialGeo: THREE.LatheGeometry | null = null;
+let _wadaTankGeo: THREE.LatheGeometry | null = null;
+function getWadaSharedGeos() {
+  if (!_wadaArchGeo) _wadaArchGeo = createMarathaArchSurroundGeometry(2.48, 2.55, 0.22);
+  if (!_wadaFinialGeo) _wadaFinialGeo = createRoofFinialGeometry();
+  if (!_wadaTankGeo) _wadaTankGeo = createWaterTankGeometry(true);
+  return { archGeo: _wadaArchGeo, finialGeo: _wadaFinialGeo, tankGeo: _wadaTankGeo };
+}
+
+/** Authoritative requested PBR roughness standards across the entire game */
+export const PBR_STANDARDS = {
+  carPaintRoughness: 0.36,
+  chromeRoughness: 0.16,
+  leatherRoughness: 0.56,
+  tireRoughness: 0.88,
+} as const;
+
+/**
+ * Upgrade a car paint material to a mirror-smooth dual-lobe Clearcoat PBR finish
+ * with its own custom grazing-angle Fresnel coat reflection via onBeforeCompile.
+ */
+export function upgradeCarPaintWithClearcoatFresnel(mat: THREE.Material): THREE.MeshPhysicalMaterial {
+  if (!(mat instanceof THREE.MeshPhysicalMaterial)) {
+    const src = mat as THREE.MeshStandardMaterial;
+    const phys = new THREE.MeshPhysicalMaterial({
+      color: src.color ? src.color.clone() : new THREE.Color(0xffffff),
+      roughness: PBR_STANDARDS.carPaintRoughness,
+      metalness: Math.max(src.metalness ?? 0.45, 0.42),
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.04,
+      ior: 1.54,
+      reflectivity: 1.0,
+      envMapIntensity: 1.65,
+    });
+    injectClearcoatFresnelShader(phys);
+    return phys;
+  }
+  mat.roughness = PBR_STANDARDS.carPaintRoughness;
+  mat.clearcoat = 1.0;
+  mat.clearcoatRoughness = 0.04;
+  mat.ior = 1.54;
+  mat.reflectivity = 1.0;
+  mat.envMapIntensity = Math.max(mat.envMapIntensity ?? 1, 1.65);
+  injectClearcoatFresnelShader(mat);
+  return mat;
+}
+
+function injectClearcoatFresnelShader(mat: THREE.MeshPhysicalMaterial): void {
+  if (mat.userData.__ccFresnelPatched) return;
+  mat.userData.__ccFresnelPatched = true;
+  mat.customProgramCacheKey = () => 'pune-clearcoat-fresnel-v2';
+  mat.onBeforeCompile = (shader) => {
+    shader.fragmentShader = shader.fragmentShader.replace(
+      '#include <dithering_fragment>',
+      /* glsl */ `
+      // Dedicated mirror-smooth clearcoat Fresnel rim sheen (GLSL ES safe pow)
+      vec3 ccViewDir = normalize(vViewPosition);
+      vec3 ccNorm = normalize(normal);
+      float ccNdotV = clamp(dot(ccNorm, ccViewDir), 0.0, 1.0);
+      float ccFresnel = 0.04 + 0.96 * pow(max(1.0 - ccNdotV, 0.0001), 5.0);
+      vec3 ccSkyCoat = mix(vec3(0.75, 0.86, 1.0), vec3(1.0, 0.84, 0.62), smoothstep(0.0, 0.5, ccNorm.y));
+      gl_FragColor.rgb += ccSkyCoat * ccFresnel * 0.42;
+      #include <dithering_fragment>
+      `
+    );
+  };
+  mat.needsUpdate = true;
+}
+
+/**
+ * Walk a vehicle rig and enforce exact PBR roughness standards:
+ * car paint 0.36 (+ Fresnel clearcoat on desktop/flagship), chrome 0.16, leather 0.56, tires 0.88.
+ */
+export function enforceVehiclePbrStandards(
+  rigRoot: THREE.Object3D,
+  allowCustomClearcoat = true
+): void {
+  const matCache = new Map<string, THREE.Material>();
+  rigRoot.traverse((obj) => {
+    if (!(obj instanceof THREE.Mesh)) return;
+    if (Array.isArray(obj.material)) return;
+    const m = obj.material;
+    if (!(m instanceof THREE.MeshStandardMaterial)) return;
+    // Skip glowing lights, glass, shadows, boost flares
+    if (m.transparent && m.opacity < 0.95) return;
+    if (m.emissive && m.emissiveIntensity > 0.15) return;
+
+    const key = m.uuid;
+    if (matCache.has(key)) {
+      obj.material = matCache.get(key)!;
+      return;
+    }
+
+    const r = m.roughness;
+    const met = m.metalness;
+    const lum = m.color.r * 0.299 + m.color.g * 0.587 + m.color.b * 0.114;
+
+    if (met >= 0.82 && lum >= 0.5) {
+      // Chrome
+      m.roughness = PBR_STANDARDS.chromeRoughness;
+      m.metalness = 0.96;
+      m.envMapIntensity = allowCustomClearcoat ? 1.75 : 1.15;
+      matCache.set(key, m);
+    } else if (lum < 0.14 && r >= 0.8) {
+      // Rubber / Tires
+      m.roughness = PBR_STANDARDS.tireRoughness;
+      m.metalness = 0.02;
+      matCache.set(key, m);
+    } else if (met < 0.15 && r >= 0.62 && r <= 0.86 && m.color.r >= m.color.b && lum < 0.38) {
+      // Leather seats / grips / dash
+      m.roughness = PBR_STANDARDS.leatherRoughness;
+      m.metalness = 0.04;
+      matCache.set(key, m);
+    } else if (met >= 0.22 || (m instanceof THREE.MeshPhysicalMaterial && m.clearcoat > 0.1) || (r <= 0.48 && lum > 0.14 && lum < 0.95)) {
+      if (allowCustomClearcoat) {
+        // Car paint body panel -> roughness 0.36 + mirror clearcoat with Fresnel!
+        const upgraded = upgradeCarPaintWithClearcoatFresnel(m);
+        obj.material = upgraded;
+        matCache.set(key, upgraded);
+      } else {
+        // Mobile-safe glossy PBR MeshStandardMaterial (no custom onBeforeCompile / clearcoat pass on PowerVR!)
+        const std = new THREE.MeshStandardMaterial({
+          color: m.color ? m.color.clone() : new THREE.Color(0xffffff),
+          roughness: PBR_STANDARDS.carPaintRoughness,
+          metalness: Math.max(m.metalness ?? 0.4, 0.38),
+          envMapIntensity: 1.05,
+        });
+        obj.material = std;
+        matCache.set(key, std);
+      }
+    } else {
+      if (!allowCustomClearcoat && m instanceof THREE.MeshPhysicalMaterial) {
+        const std = new THREE.MeshStandardMaterial({
+          color: m.color ? m.color.clone() : new THREE.Color(0xffffff),
+          roughness: m.roughness,
+          metalness: m.metalness,
+          transparent: m.transparent,
+          opacity: m.opacity,
+          envMapIntensity: 1.0,
+        });
+        obj.material = std;
+        matCache.set(key, std);
+      } else {
+        matCache.set(key, m);
+      }
+    }
+  });
+}
 
 export interface PlayerCharacterRig {
   group: THREE.Group;
   bodyGroup: THREE.Group;
+  hipsGroup: THREE.Group;
+  spineGroup: THREE.Group;
   torsoMesh: THREE.Mesh;
   headGroup: THREE.Group;
   leftArm: THREE.Group;
@@ -15,6 +173,8 @@ export interface PlayerCharacterRig {
   rightLeg: THREE.Group;
   leftShin: THREE.Group;
   rightShin: THREE.Group;
+  leftFoot: THREE.Group;
+  rightFoot: THREE.Group;
 }
 
 export interface AutoRickshawRig {
@@ -31,11 +191,11 @@ export interface AutoRickshawRig {
 export type PlayerVehicleRig = AutoRickshawRig;
 
 /**
- * Realistic Articulated 3D Pune Character Model:
- * Sculpted facial features (nose bridge, ears, eyes w/ sclera+iris, curled Maratha moustache),
- * layered diagonal Maharashtrian saffron pagdi/pheta turban, tailored cream cotton kurta
- * with flared side-slit skirt & placket, curved TubeGeometry maroon-gold uparne/gamcha shawl,
- * draped pleated off-white dhoti, articulated elbows & knees, and leather Kolhapuri chappals.
+ * Realistic Articulated 3D Pune Character Model (~7.5-head athletic proportions):
+ * Hierarchical pelvis (`hipsGroup`) -> spine/chest (`spineGroup`) -> neck & head (`headGroup`),
+ * broad sculpted shoulders with relaxed elbow flexion & detailed hands, tapered cotton kurta
+ * with flared hem, curved maroon-gold gamcha/uparne shawl anchored to the spine, articulated
+ * long-legged dhoti drape with knee joints, and sculpted Kolhapuri leather chappals.
  * Faces -Z in Pune Drift world space via inner root rotation.
  */
 export function createPlayerCharacter(options?: {
@@ -45,7 +205,8 @@ export function createPlayerCharacter(options?: {
   textures?: ProceduralTextureSet;
 }): PlayerCharacterRig {
   const targetHeight = options?.height ?? 1.84;
-  const baseScale = targetHeight / 2.58;
+  const designHeight = 2.58;
+  const baseScale = targetHeight / designHeight;
   const seated = options?.seated ?? false;
 
   const group = new THREE.Group();
@@ -56,7 +217,7 @@ export function createPlayerCharacter(options?: {
 
   if (options?.includeShadow && options.textures) {
     const shadow = new THREE.Mesh(
-      new THREE.PlaneGeometry(1.18, 1.18),
+      new THREE.PlaneGeometry(1.1, 1.1),
       new THREE.MeshBasicMaterial({
         map: options.textures.contactShadow,
         transparent: true,
@@ -64,26 +225,68 @@ export function createPlayerCharacter(options?: {
       })
     );
     shadow.rotation.x = -Math.PI / 2;
-    shadow.position.y = 0.03;
+    shadow.position.y = 0.005;
     group.add(shadow);
   }
 
-  // Realistic cloth & skin PBR materials
+  // Realistic cloth (with woven fabric normal map), leather (0.56), and skin PBR materials
+  const fabricNormal = options?.textures?.fabricNormal ?? null;
+  const fabricNormalScale = new THREE.Vector2(0.75, 0.75);
   const skinMat = new THREE.MeshStandardMaterial({ color: 0xc27e42, roughness: 0.54, metalness: 0.02 });
   const skinShadeMat = new THREE.MeshStandardMaterial({ color: 0xad6b34, roughness: 0.58 });
-  const kurtaMat = new THREE.MeshStandardMaterial({ color: 0xf4ecd8, roughness: 0.88, metalness: 0.02 });
-  const kurtaTrimMat = new THREE.MeshStandardMaterial({ color: 0xe3d6b8, roughness: 0.82 });
-  const dhotiMat = new THREE.MeshStandardMaterial({ color: 0xe9e3d2, roughness: 0.92 });
-  const dhotiShadowMat = new THREE.MeshStandardMaterial({ color: 0xd9d1bd, roughness: 0.94 });
-  const shawlMat = new THREE.MeshStandardMaterial({ color: 0x8b2332, roughness: 0.82 });
-  const zariGoldMat = new THREE.MeshStandardMaterial({ color: 0xd9a438, roughness: 0.35, metalness: 0.55 });
-  const turbanMat = new THREE.MeshStandardMaterial({ color: 0xd97b1e, roughness: 0.78 });
-  const turbanDarkMat = new THREE.MeshStandardMaterial({ color: 0xc26514, roughness: 0.82 });
-  const leatherMat = new THREE.MeshStandardMaterial({ color: 0x5c3419, roughness: 0.65 });
-  const soleMat = new THREE.MeshStandardMaterial({ color: 0x2d1a0d, roughness: 0.9 });
+  const kurtaMat = new THREE.MeshStandardMaterial({
+    color: 0xf4ecd8,
+    roughness: 0.86,
+    metalness: 0.02,
+    normalMap: fabricNormal,
+    normalScale: fabricNormalScale,
+  });
+  const kurtaTrimMat = new THREE.MeshStandardMaterial({
+    color: 0xe3d6b8,
+    roughness: 0.82,
+    normalMap: fabricNormal,
+    normalScale: fabricNormalScale,
+  });
+  const dhotiMat = new THREE.MeshStandardMaterial({
+    color: 0xe9e3d2,
+    roughness: 0.9,
+    normalMap: fabricNormal,
+    normalScale: fabricNormalScale,
+  });
+  const dhotiShadowMat = new THREE.MeshStandardMaterial({
+    color: 0xd8d0bc,
+    roughness: 0.92,
+    normalMap: fabricNormal,
+    normalScale: fabricNormalScale,
+  });
+  const shawlMat = new THREE.MeshStandardMaterial({
+    color: 0x8b2332,
+    roughness: 0.82,
+    normalMap: fabricNormal,
+    normalScale: fabricNormalScale,
+  });
+  const zariGoldMat = new THREE.MeshStandardMaterial({ color: 0xd9a438, roughness: 0.24, metalness: 0.78 });
+  const turbanMat = new THREE.MeshStandardMaterial({
+    color: 0xd97b1e,
+    roughness: 0.78,
+    normalMap: fabricNormal,
+    normalScale: fabricNormalScale,
+  });
+  const turbanDarkMat = new THREE.MeshStandardMaterial({
+    color: 0xc26514,
+    roughness: 0.82,
+    normalMap: fabricNormal,
+    normalScale: fabricNormalScale,
+  });
+  const leatherMat = new THREE.MeshStandardMaterial({
+    color: 0x5c3419,
+    roughness: PBR_STANDARDS.leatherRoughness,
+    metalness: 0.04,
+  });
+  const soleMat = new THREE.MeshStandardMaterial({ color: 0x2d1a0d, roughness: PBR_STANDARDS.tireRoughness });
   const hairMat = new THREE.MeshStandardMaterial({ color: 0x1b1715, roughness: 0.88 });
   const scleraMat = new THREE.MeshStandardMaterial({ color: 0xfaf7f0, roughness: 0.25 });
-  const buttonMat = new THREE.MeshStandardMaterial({ color: 0xc99c38, roughness: 0.35, metalness: 0.65 });
+  const buttonMat = new THREE.MeshStandardMaterial({ color: 0xc99c38, roughness: PBR_STANDARDS.chromeRoughness, metalness: 0.92 });
 
   const createMesh = (
     geometry: THREE.BufferGeometry,
@@ -99,198 +302,230 @@ export function createPlayerCharacter(options?: {
     return mesh;
   };
 
-  // --- LOWER BODY: DRAPED DHOTI WAIST & ARTICULATED LEGS ---
-  const dhotiWaist = createMesh(new THREE.CylinderGeometry(0.33, 0.39, 0.42, 24), dhotiMat, 0, 1.0, 0);
-  dhotiWaist.scale.set(1.06, 1, 0.86);
-  bodyGroup.add(dhotiWaist);
+  // --- PELVIS / HIPS PIVOT (y = 1.19 gives athletic ~46% leg proportion & flush soles) ---
+  const hipY = 1.19;
+  const hipsGroup = new THREE.Group();
+  hipsGroup.position.set(0, hipY, 0);
+  bodyGroup.add(hipsGroup);
 
-  // Layered center dhoti front pleats + tucked border
-  const pleatMain = createMesh(new THREE.BoxGeometry(0.15, 0.66, 0.08), dhotiMat, 0, 0.6, 0.24);
-  const pleatSubL = createMesh(new THREE.BoxGeometry(0.05, 0.62, 0.06), dhotiShadowMat, -0.08, 0.61, 0.22);
-  pleatSubL.rotation.z = -0.05;
-  const pleatSubR = createMesh(new THREE.BoxGeometry(0.05, 0.62, 0.06), dhotiShadowMat, 0.08, 0.61, 0.22);
-  pleatSubR.rotation.z = 0.05;
-  const pleatHem = createMesh(new THREE.BoxGeometry(0.155, 0.04, 0.085), zariGoldMat, 0, 0.28, 0.24);
-  bodyGroup.add(pleatMain, pleatSubL, pleatSubR, pleatHem);
+  // Tapered pelvis dhoti wrap (fitted, athletic silhouette instead of barrel cylinder)
+  const dhotiWaist = createMesh(new THREE.CylinderGeometry(0.245, 0.285, 0.32, 24), dhotiMat, 0, 0.04, 0);
+  dhotiWaist.scale.set(1.06, 1, 0.78);
+  hipsGroup.add(dhotiWaist);
 
-  const hipY = 0.92;
-  const makeDhotiLeg = (side: -1 | 1): { leg: THREE.Group; shin: THREE.Group } => {
+  // Compact tucked center dhoti drape (ends above knee stride zone so legs never clip)
+  const pleatMain = createMesh(new THREE.CylinderGeometry(0.08, 0.11, 0.42, 12), dhotiMat, 0, -0.18, 0.14);
+  pleatMain.scale.set(1.1, 1, 0.52);
+  pleatMain.rotation.x = -0.06;
+  const pleatSubL = createMesh(new THREE.BoxGeometry(0.045, 0.38, 0.04), dhotiShadowMat, -0.06, -0.17, 0.13);
+  pleatSubL.rotation.z = -0.06;
+  const pleatSubR = createMesh(new THREE.BoxGeometry(0.045, 0.38, 0.04), dhotiShadowMat, 0.06, -0.17, 0.13);
+  pleatSubR.rotation.z = 0.06;
+  const pleatHem = createMesh(new THREE.BoxGeometry(0.13, 0.032, 0.055), zariGoldMat, 0, -0.38, 0.155);
+  hipsGroup.add(pleatMain, pleatSubL, pleatSubR, pleatHem);
+
+  // --- ARTICULATED LONG LEGS (THIGH -> KNEE -> SHIN -> ANKLE -> KOLHAPURI CHAPPAL) ---
+  const makeDhotiLeg = (side: -1 | 1): { leg: THREE.Group; shin: THREE.Group; foot: THREE.Group } => {
     const leg = new THREE.Group();
-    leg.position.set(side * 0.165, hipY, 0);
+    leg.position.set(side * 0.135, -0.02, 0);
 
-    // Sculpted draped upper dhoti thigh
-    const thigh = createMesh(new THREE.CylinderGeometry(0.19, 0.155, 0.44, 18), dhotiMat, 0, -0.22, 0);
-    thigh.scale.set(1.02, 1, 1.08);
-    const foldRing = createMesh(new THREE.TorusGeometry(0.155, 0.024, 8, 16), dhotiShadowMat, 0, -0.4, 0);
+    // Sculpted draped upper dhoti thigh tapering cleanly into the knee
+    const thigh = createMesh(new THREE.CylinderGeometry(0.152, 0.116, 0.56, 18), dhotiMat, 0, -0.28, 0);
+    thigh.scale.set(0.98, 1, 1.04);
+    const kneeCap = createMesh(new THREE.SphereGeometry(0.112, 14, 12), dhotiMat, 0, -0.56, 0.01);
+    kneeCap.scale.set(0.96, 0.85, 0.98);
+    const foldRing = createMesh(new THREE.TorusGeometry(0.116, 0.019, 8, 16), dhotiShadowMat, 0, -0.53, 0);
     foldRing.rotation.x = Math.PI / 2 + 0.12;
-    leg.add(thigh, foldRing);
+    leg.add(thigh, kneeCap, foldRing);
 
-    // Articulated knee pivot -> draped calf wrap + bare ankle + sculpted Kolhapuri chappal
+    // Articulated knee pivot at y = -0.56 -> ankle at -0.51 -> sole bottom at -0.60
     const shin = new THREE.Group();
-    shin.position.set(0, -0.42, 0);
+    shin.position.set(0, -0.56, 0);
 
-    const upperShin = createMesh(new THREE.CylinderGeometry(0.145, 0.105, 0.22, 16), dhotiMat, 0, -0.1, 0);
-    const calfSkin = createMesh(new THREE.CylinderGeometry(0.072, 0.058, 0.23, 14), skinMat, 0, -0.27, 0);
-    const ankleBand = createMesh(new THREE.CylinderGeometry(0.062, 0.066, 0.06, 12), skinMat, 0, -0.39, 0);
+    const upperShin = createMesh(new THREE.CylinderGeometry(0.106, 0.078, 0.25, 16), dhotiMat, 0, -0.12, 0);
+    const calfMuscle = createMesh(new THREE.SphereGeometry(0.07, 12, 10), skinMat, 0, -0.26, -0.012);
+    calfMuscle.scale.set(0.9, 1.55, 0.96);
+    const calfSkin = createMesh(new THREE.CylinderGeometry(0.062, 0.048, 0.34, 14), skinMat, 0, -0.36, 0);
+    const ankleBand = createMesh(new THREE.SphereGeometry(0.052, 10, 8), skinMat, 0, -0.51, 0);
 
-    // Foot + sculpted Kolhapuri leather chappal (sole, raised heel, criss-cross leather strap & toe ring)
-    const foot = createMesh(new THREE.BoxGeometry(0.12, 0.065, 0.24), skinMat, 0, -0.435, 0.055);
-    const toes = createMesh(new THREE.SphereGeometry(0.058, 10, 8), skinMat, 0, -0.44, 0.16);
-    toes.scale.set(1.04, 0.56, 0.9);
-    const sole = createMesh(new THREE.BoxGeometry(0.145, 0.028, 0.295), soleMat, 0, -0.48, 0.06);
-    const heel = createMesh(new THREE.BoxGeometry(0.138, 0.022, 0.09), soleMat, 0, -0.49, -0.04);
-    const vampStrap = createMesh(new THREE.BoxGeometry(0.148, 0.032, 0.075), leatherMat, 0, -0.42, 0.09);
-    const toeStrap = createMesh(new THREE.TorusGeometry(0.028, 0.01, 6, 10), leatherMat, side * -0.025, -0.435, 0.155);
+    // Articulated ankle / foot pivot for heel-strike dorsiflexion & toe-off push
+    const footGroup = new THREE.Group();
+    footGroup.position.set(0, -0.51, 0);
+
+    const foot = createMesh(new THREE.BoxGeometry(0.106, 0.055, 0.23), skinMat, 0, -0.035, 0.065);
+    const toes = createMesh(new THREE.SphereGeometry(0.052, 10, 8), skinMat, 0, -0.04, 0.17);
+    toes.scale.set(1.02, 0.55, 0.88);
+    const sole = createMesh(new THREE.BoxGeometry(0.128, 0.025, 0.285), soleMat, 0, -0.075, 0.068);
+    const heel = createMesh(new THREE.BoxGeometry(0.122, 0.02, 0.085), soleMat, 0, -0.084, -0.03);
+    const vampStrap = createMesh(new THREE.BoxGeometry(0.132, 0.028, 0.072), leatherMat, 0, -0.022, 0.095);
+    const toeStrap = createMesh(new THREE.TorusGeometry(0.025, 0.009, 6, 10), leatherMat, side * -0.022, -0.035, 0.16);
     toeStrap.rotation.x = Math.PI / 2;
 
-    shin.add(upperShin, calfSkin, ankleBand, foot, toes, sole, heel, vampStrap, toeStrap);
+    footGroup.add(foot, toes, sole, heel, vampStrap, toeStrap);
+    shin.add(upperShin, calfMuscle, calfSkin, ankleBand, footGroup);
     leg.add(shin);
-    return { leg, shin };
+    return { leg, shin, foot: footGroup };
   };
 
   const leftLegRig = makeDhotiLeg(-1);
   const rightLegRig = makeDhotiLeg(1);
-  bodyGroup.add(leftLegRig.leg, rightLegRig.leg);
+  hipsGroup.add(leftLegRig.leg, rightLegRig.leg);
 
-  // --- TORSO: TAILORED COTTON KURTA, COLLAR, PLACKET & CURVED GAMCHA SHAWL ---
-  // Lathe profile gives realistic shoulder slope, chest fullness, waist nip, and flared kurta hem
+  // --- SPINE / TORSO PIVOT (allows natural chest posture, forward lean & shoulder twist) ---
+  const spineGroup = new THREE.Group();
+  spineGroup.position.set(0, 0.08, 0); // Relative to hipsGroup (y = 1.26 world)
+  hipsGroup.add(spineGroup);
+
+  // V-tapered athletic cotton kurta: tailored waist nip -> broad chest -> sculpted hem flare
   const kurtaProfile = [
     new THREE.Vector2(0.0, 0.0),
-    new THREE.Vector2(0.39, 0.02),
-    new THREE.Vector2(0.365, 0.22),
-    new THREE.Vector2(0.315, 0.48),
-    new THREE.Vector2(0.355, 0.72),
-    new THREE.Vector2(0.32, 0.85),
-    new THREE.Vector2(0.15, 0.91),
+    new THREE.Vector2(0.305, 0.02),
+    new THREE.Vector2(0.275, 0.22),
+    new THREE.Vector2(0.242, 0.42),
+    new THREE.Vector2(0.295, 0.68),
+    new THREE.Vector2(0.275, 0.84),
+    new THREE.Vector2(0.13, 0.91),
     new THREE.Vector2(0.0, 0.91),
   ];
   const kurtaGeo = new THREE.LatheGeometry(kurtaProfile, 26);
-  kurtaGeo.translate(0, -0.45, 0);
-  const torsoMesh = createMesh(kurtaGeo, kurtaMat, 0, 1.47, 0);
-  torsoMesh.scale.set(1.08, 1, 0.78);
-  bodyGroup.add(torsoMesh);
+  kurtaGeo.translate(0, -0.26, 0);
+  const torsoMesh = createMesh(kurtaGeo, kurtaMat, 0, 0.06, 0);
+  torsoMesh.scale.set(1.12, 1, 0.74);
+  spineGroup.add(torsoMesh);
 
-  // Subtle chest shoulders cushion + mandarin bandhgala collar + front button placket
-  const chestPad = createMesh(new THREE.SphereGeometry(0.31, 18, 14), kurtaMat, 0, 1.72, 0.02);
-  chestPad.scale.set(1.26, 0.56, 0.8);
-  const collar = createMesh(new THREE.CylinderGeometry(0.14, 0.15, 0.095, 20), kurtaTrimMat, 0, 1.93, 0.01);
-  const collarRim = createMesh(new THREE.TorusGeometry(0.142, 0.016, 8, 20), zariGoldMat, 0, 1.97, 0.01);
+  // Broad upper thoracic chest + sloped trapezius shoulders (replaces flat shelf look)
+  const chestPad = createMesh(new THREE.SphereGeometry(0.275, 20, 14), kurtaMat, 0, 0.50, 0.015);
+  chestPad.scale.set(1.24, 0.58, 0.76);
+  const backShoulderPad = createMesh(new THREE.SphereGeometry(0.25, 16, 12), kurtaMat, 0, 0.54, -0.025);
+  backShoulderPad.scale.set(1.28, 0.42, 0.64);
+  const collar = createMesh(new THREE.CylinderGeometry(0.118, 0.132, 0.085, 20), kurtaTrimMat, 0, 0.69, 0.012);
+  const collarRim = createMesh(new THREE.TorusGeometry(0.12, 0.014, 8, 20), zariGoldMat, 0, 0.73, 0.012);
   collarRim.rotation.x = Math.PI / 2;
 
-  const placket = createMesh(new THREE.BoxGeometry(0.06, 0.34, 0.03), kurtaTrimMat, 0, 1.74, 0.255);
+  const placket = createMesh(new THREE.BoxGeometry(0.052, 0.30, 0.026), kurtaTrimMat, 0, 0.51, 0.21);
   placket.rotation.x = -0.06;
-  bodyGroup.add(chestPad, collar, collarRim, placket);
+  spineGroup.add(chestPad, backShoulderPad, collar, collarRim, placket);
 
   for (let i = 0; i < 4; i++) {
-    const btn = createMesh(new THREE.SphereGeometry(0.014, 8, 8), buttonMat, 0, 1.85 - i * 0.075, 0.27);
-    bodyGroup.add(btn);
+    const btn = createMesh(new THREE.SphereGeometry(0.012, 8, 8), buttonMat, 0, 0.61 - i * 0.068, 0.222);
+    spineGroup.add(btn);
   }
 
-  // Maroon Kamarbandh waistband with gold trim
-  const belt = createMesh(new THREE.TorusGeometry(0.335, 0.034, 10, 26), shawlMat, 0, 1.16, 0);
+  // Maroon Kamarbandh waistband with gold trim (anchored to waist base)
+  const belt = createMesh(new THREE.TorusGeometry(0.258, 0.028, 10, 26), shawlMat, 0, 0.02, 0);
   belt.rotation.x = Math.PI / 2;
-  belt.scale.set(1.06, 0.82, 1);
-  const beltKnot = createMesh(new THREE.BoxGeometry(0.11, 0.12, 0.06), zariGoldMat, -0.18, 1.13, 0.27);
-  bodyGroup.add(belt, beltKnot);
+  belt.scale.set(1.1, 0.76, 1);
+  const beltKnot = createMesh(new THREE.BoxGeometry(0.095, 0.10, 0.052), zariGoldMat, -0.14, 0.0, 0.20);
+  spineGroup.add(belt, beltKnot);
 
-  // Sculpted curved Maroon Uparne / Gamcha Shawl draping seamlessly over right shoulder
+  // Sculpted curved Maroon Uparne / Gamcha Shawl draping seamlessly over right shoulder inside spineGroup
   const shawlCurve = new THREE.CatmullRomCurve3([
-    new THREE.Vector3(0.24, 1.16, 0.26),
-    new THREE.Vector3(0.26, 1.62, 0.26),
-    new THREE.Vector3(0.25, 1.91, 0.12),
-    new THREE.Vector3(0.25, 1.92, -0.12),
-    new THREE.Vector3(0.25, 1.56, -0.25),
-    new THREE.Vector3(0.23, 1.14, -0.26),
+    new THREE.Vector3(0.20, 0.01, 0.205),
+    new THREE.Vector3(0.225, 0.42, 0.21),
+    new THREE.Vector3(0.215, 0.675, 0.09),
+    new THREE.Vector3(0.215, 0.68, -0.09),
+    new THREE.Vector3(0.22, 0.38, -0.20),
+    new THREE.Vector3(0.20, -0.02, -0.205),
   ]);
-  const shawlTube = createMesh(new THREE.TubeGeometry(shawlCurve, 28, 0.075, 10, false), shawlMat);
-  shawlTube.scale.set(1.45, 1, 0.55);
-  const shawlTrimFront = createMesh(new THREE.BoxGeometry(0.17, 0.04, 0.075), zariGoldMat, 0.27, 1.16, 0.255);
-  const shawlTrimBack = createMesh(new THREE.BoxGeometry(0.17, 0.04, 0.075), zariGoldMat, 0.26, 1.14, -0.255);
-  bodyGroup.add(shawlTube, shawlTrimFront, shawlTrimBack);
+  const shawlTube = createMesh(new THREE.TubeGeometry(shawlCurve, 28, 0.062, 10, false), shawlMat);
+  shawlTube.scale.set(1.42, 1, 0.54);
+  const shawlTrimFront = createMesh(new THREE.BoxGeometry(0.14, 0.036, 0.065), zariGoldMat, 0.215, 0.0, 0.20);
+  const shawlTrimBack = createMesh(new THREE.BoxGeometry(0.14, 0.036, 0.065), zariGoldMat, 0.21, -0.02, -0.20);
+  spineGroup.add(shawlTube, shawlTrimFront, shawlTrimBack);
 
-  // --- ARTICULATED ARMS (SHOULDER -> UPPER SLEEVE -> ELBOW -> FOREARM -> HAND) ---
+  // --- ARTICULATED ARMS (DELTOID -> BICEP -> ELBOW -> FOREARM -> WRIST -> HAND) ---
   const makeArm = (side: -1 | 1): { arm: THREE.Group; forearm: THREE.Group } => {
     const arm = new THREE.Group();
-    arm.position.set(side * 0.4, 1.81, 0);
+    arm.position.set(side * 0.355, 0.585, 0.005);
 
-    const shoulderCap = createMesh(new THREE.SphereGeometry(0.105, 14, 12), kurtaMat, 0, -0.02, 0);
-    const upperSleeve = createMesh(new THREE.CylinderGeometry(0.1, 0.088, 0.3, 14), kurtaMat, 0, -0.17, 0);
+    // Rounded deltoid shoulder cap seated cleanly into chest shoulder socket
+    const shoulderCap = createMesh(new THREE.SphereGeometry(0.096, 14, 12), kurtaMat, 0, -0.01, 0);
+    shoulderCap.scale.set(1.06, 1.04, 0.96);
+    const upperSleeve = createMesh(new THREE.CylinderGeometry(0.088, 0.074, 0.32, 14), kurtaMat, 0, -0.17, 0);
+    const elbowJoint = createMesh(new THREE.SphereGeometry(0.072, 12, 10), kurtaMat, 0, -0.33, 0);
 
     const forearm = new THREE.Group();
-    forearm.position.set(0, -0.31, 0);
+    forearm.position.set(0, -0.33, 0);
 
-    const lowerSleeve = createMesh(new THREE.CylinderGeometry(0.084, 0.072, 0.25, 14), kurtaMat, 0, -0.12, 0);
-    const cuff = createMesh(new THREE.CylinderGeometry(0.075, 0.075, 0.035, 14), kurtaTrimMat, 0, -0.24, 0);
-    const wrist = createMesh(new THREE.CylinderGeometry(0.052, 0.048, 0.05, 10), skinMat, 0, -0.27, 0);
-    const palm = createMesh(new THREE.BoxGeometry(0.075, 0.1, 0.095), skinMat, 0, -0.33, 0.01);
-    const thumb = createMesh(new THREE.CylinderGeometry(0.016, 0.018, 0.06, 8), skinMat, side * -0.04, -0.32, 0.045);
-    thumb.rotation.x = 0.4;
+    const lowerSleeve = createMesh(new THREE.CylinderGeometry(0.072, 0.058, 0.27, 14), kurtaMat, 0, -0.13, 0);
+    const cuff = createMesh(new THREE.CylinderGeometry(0.062, 0.062, 0.032, 14), kurtaTrimMat, 0, -0.26, 0);
+    const wrist = createMesh(new THREE.CylinderGeometry(0.044, 0.04, 0.052, 10), skinMat, 0, -0.295, 0);
+    const palm = createMesh(new THREE.BoxGeometry(0.056, 0.095, 0.082), skinMat, 0, -0.36, 0.012);
+    const fingers = createMesh(new THREE.BoxGeometry(0.05, 0.062, 0.068), skinShadeMat, side * -0.006, -0.42, 0.02);
+    fingers.rotation.z = side * -0.12;
+    const thumb = createMesh(new THREE.CylinderGeometry(0.014, 0.016, 0.056, 8), skinMat, side * -0.024, -0.35, 0.052);
+    thumb.rotation.x = 0.45;
+    thumb.rotation.z = side * -0.22;
 
-    forearm.add(lowerSleeve, cuff, wrist, palm, thumb);
-    arm.add(shoulderCap, upperSleeve, forearm);
-    arm.rotation.z = side === -1 ? 0.12 : -0.12;
+    forearm.add(lowerSleeve, cuff, wrist, palm, fingers, thumb);
+    arm.add(shoulderCap, upperSleeve, elbowJoint, forearm);
+    // Natural relaxed shoulder abduction outward (-Z for left/-1, +Z for right/+1) + anatomical carrying angle
+    arm.rotation.z = side === -1 ? -0.135 : 0.135;
+    arm.rotation.x = -0.05;
+    forearm.rotation.x = -0.26;
+    forearm.rotation.z = side === -1 ? 0.045 : -0.045;
     return { arm, forearm };
   };
   const leftArmRig = makeArm(-1);
   const rightArmRig = makeArm(1);
-  bodyGroup.add(leftArmRig.arm, rightArmRig.arm);
+  spineGroup.add(leftArmRig.arm, rightArmRig.arm);
 
-  // --- SCULPTED HEAD, FACIAL FEATURES & MULTI-FOLD MAHARASHTRIAN PAGDI ---
+  // --- SCULPTED HEAD, NATURAL NECK & LAYERED MAHARASHTRIAN PAGDI (Refined 7.5-head ratio) ---
   const headGroup = new THREE.Group();
-  headGroup.position.set(0, 1.98, 0);
+  headGroup.position.set(0, 0.74, 0.02); // Slightly forward cervical posture
 
-  const neck = createMesh(new THREE.CylinderGeometry(0.088, 0.112, 0.16, 14), skinMat, 0, 0.02, 0);
-  const head = createMesh(new THREE.SphereGeometry(0.225, 28, 24), skinMat, 0, 0.25, 0);
-  head.scale.set(0.92, 1.07, 0.96);
+  const neck = createMesh(new THREE.CylinderGeometry(0.074, 0.095, 0.14, 14), skinMat, 0, 0.03, -0.008);
+  neck.rotation.x = 0.08; // Natural forward neck posture
+  const head = createMesh(new THREE.SphereGeometry(0.178, 28, 24), skinMat, 0, 0.22, 0.01);
+  head.scale.set(0.9, 1.08, 0.96);
 
-  // Jaw & chin taper + sculpted cheeks
-  const chin = createMesh(new THREE.SphereGeometry(0.11, 14, 12), skinMat, 0, 0.1, 0.09);
-  chin.scale.set(1.05, 0.72, 0.92);
+  // Jaw & chin taper
+  const chin = createMesh(new THREE.SphereGeometry(0.088, 14, 12), skinMat, 0, 0.10, 0.082);
+  chin.scale.set(1.02, 0.72, 0.92);
 
   // Ears
   for (const sx of [-1, 1]) {
-    const ear = createMesh(new THREE.SphereGeometry(0.045, 10, 8), skinShadeMat, sx * 0.21, 0.24, -0.01);
+    const ear = createMesh(new THREE.SphereGeometry(0.036, 10, 8), skinShadeMat, sx * 0.165, 0.21, 0.0);
     ear.scale.set(0.36, 1.15, 0.75);
     headGroup.add(ear);
   }
 
   // Nose bridge + tip
-  const noseBridge = createMesh(new THREE.BoxGeometry(0.04, 0.09, 0.05), skinMat, 0, 0.25, 0.21);
+  const noseBridge = createMesh(new THREE.BoxGeometry(0.032, 0.074, 0.042), skinMat, 0, 0.22, 0.174);
   noseBridge.rotation.x = -0.2;
-  const noseTip = createMesh(new THREE.SphereGeometry(0.028, 10, 10), skinShadeMat, 0, 0.205, 0.232);
+  const noseTip = createMesh(new THREE.SphereGeometry(0.022, 10, 10), skinShadeMat, 0, 0.184, 0.192);
 
   // Detailed eyes (sclera + iris + eyebrows)
   for (const sx of [-1, 1]) {
-    const sclera = createMesh(new THREE.SphereGeometry(0.028, 12, 10), scleraMat, sx * 0.078, 0.285, 0.196);
+    const sclera = createMesh(new THREE.SphereGeometry(0.023, 12, 10), scleraMat, sx * 0.062, 0.25, 0.164);
     sclera.scale.set(1.15, 0.8, 0.55);
-    const iris = createMesh(new THREE.SphereGeometry(0.016, 10, 8), hairMat, sx * 0.078, 0.285, 0.208);
-    const brow = createMesh(new THREE.BoxGeometry(0.068, 0.016, 0.02), hairMat, sx * 0.08, 0.328, 0.205);
+    const iris = createMesh(new THREE.SphereGeometry(0.013, 10, 8), hairMat, sx * 0.062, 0.25, 0.174);
+    const brow = createMesh(new THREE.BoxGeometry(0.056, 0.013, 0.016), hairMat, sx * 0.064, 0.285, 0.172);
     brow.rotation.z = sx * -0.08;
     headGroup.add(sclera, iris, brow);
   }
 
   // Natural mouth & curled Maratha moustache
-  const lips = createMesh(new THREE.BoxGeometry(0.078, 0.018, 0.024), skinShadeMat, 0, 0.138, 0.205);
+  const lips = createMesh(new THREE.BoxGeometry(0.062, 0.015, 0.02), skinShadeMat, 0, 0.132, 0.172);
   for (const sx of [-1, 1]) {
-    const stacheHalf = createMesh(new THREE.BoxGeometry(0.085, 0.024, 0.032), hairMat, sx * 0.04, 0.168, 0.214);
+    const stacheHalf = createMesh(new THREE.BoxGeometry(0.068, 0.02, 0.026), hairMat, sx * 0.032, 0.156, 0.178);
     stacheHalf.rotation.z = sx * 0.14;
-    const tipCurl = createMesh(new THREE.SphereGeometry(0.016, 8, 8), hairMat, sx * 0.088, 0.178, 0.208);
+    const tipCurl = createMesh(new THREE.SphereGeometry(0.013, 8, 8), hairMat, sx * 0.072, 0.165, 0.173);
     headGroup.add(stacheHalf, tipCurl);
   }
 
-  // Layered Maharashtrian Saffron Pagdi / Pheta Turban (3 criss-cross folds + crown + side turra crest + tail)
-  const turbanFold1 = createMesh(new THREE.TorusGeometry(0.215, 0.068, 14, 28), turbanMat, 0, 0.355, -0.01);
+  // Layered Maharashtrian Saffron Pagdi / Pheta Turban proportioned cleanly to refined head
+  const turbanFold1 = createMesh(new THREE.TorusGeometry(0.172, 0.054, 14, 28), turbanMat, 0, 0.305, 0.0);
   turbanFold1.rotation.set(Math.PI / 2 - 0.18, 0.12, 0.12);
-  const turbanFold2 = createMesh(new THREE.TorusGeometry(0.22, 0.064, 14, 28), turbanDarkMat, 0, 0.37, -0.01);
+  const turbanFold2 = createMesh(new THREE.TorusGeometry(0.176, 0.051, 14, 28), turbanDarkMat, 0, 0.318, 0.0);
   turbanFold2.rotation.set(Math.PI / 2 - 0.14, -0.15, -0.14);
-  const turbanBand = createMesh(new THREE.TorusGeometry(0.226, 0.04, 10, 26), zariGoldMat, 0, 0.34, 0.0);
+  const turbanBand = createMesh(new THREE.TorusGeometry(0.181, 0.032, 10, 26), zariGoldMat, 0, 0.292, 0.01);
   turbanBand.rotation.set(Math.PI / 2 - 0.12, 0, 0);
-  const turbanCrown = createMesh(new THREE.SphereGeometry(0.225, 22, 16), turbanMat, 0, 0.41, -0.02);
+  const turbanCrown = createMesh(new THREE.SphereGeometry(0.18, 22, 16), turbanMat, 0, 0.352, -0.01);
   turbanCrown.scale.set(1.02, 0.68, 1.06);
-  // Decorative side crest & draped pheta tail on back
-  const turraFan = createMesh(new THREE.CylinderGeometry(0.06, 0.02, 0.16, 8), turbanMat, -0.18, 0.48, 0.04);
+  const turraFan = createMesh(new THREE.CylinderGeometry(0.048, 0.016, 0.13, 8), turbanMat, -0.145, 0.405, 0.04);
   turraFan.rotation.z = 0.55;
-  const phetaTail = createMesh(new THREE.BoxGeometry(0.11, 0.3, 0.03), turbanDarkMat, 0.05, 0.22, -0.22);
+  const phetaTail = createMesh(new THREE.BoxGeometry(0.09, 0.25, 0.024), turbanDarkMat, 0.04, 0.19, -0.18);
   phetaTail.rotation.x = 0.22;
 
   headGroup.add(
@@ -307,29 +542,36 @@ export function createPlayerCharacter(options?: {
     turraFan,
     phetaTail
   );
-  bodyGroup.add(headGroup);
+  spineGroup.add(headGroup);
 
   if (seated) {
-    // Limb forward swing toward +Z inside rotated bodyGroup uses negative X rotation; knees bend +X; elbows bend -X
+    // Limb forward swing toward +Z inside rotated bodyGroup uses negative X rotation; knees bend +X; elbows bend -X; spine forward uses +X
+    hipsGroup.position.y = 0.94;
+    spineGroup.rotation.x = 0.12;
+    headGroup.rotation.x = -0.1;
     pleatMain.visible = false;
     pleatSubL.visible = false;
     pleatSubR.visible = false;
     pleatHem.visible = false;
-    leftLegRig.leg.rotation.x = -Math.PI * 0.42;
-    rightLegRig.leg.rotation.x = -Math.PI * 0.42;
-    leftLegRig.shin.rotation.x = Math.PI * 0.42;
-    rightLegRig.shin.rotation.x = Math.PI * 0.42;
-    leftArmRig.arm.rotation.x = -Math.PI * 0.24;
-    leftArmRig.arm.rotation.z = -0.08;
-    leftArmRig.forearm.rotation.x = -Math.PI * 0.28;
-    rightArmRig.arm.rotation.x = -Math.PI * 0.24;
-    rightArmRig.arm.rotation.z = 0.08;
-    rightArmRig.forearm.rotation.x = -Math.PI * 0.28;
+    leftLegRig.leg.rotation.x = -Math.PI * 0.44;
+    rightLegRig.leg.rotation.x = -Math.PI * 0.44;
+    leftLegRig.shin.rotation.x = Math.PI * 0.46;
+    rightLegRig.shin.rotation.x = Math.PI * 0.46;
+    leftArmRig.arm.rotation.x = -Math.PI * 0.26;
+    leftArmRig.arm.rotation.z = 0.03;
+    leftArmRig.forearm.rotation.x = -Math.PI * 0.30;
+    leftArmRig.forearm.rotation.z = 0;
+    rightArmRig.arm.rotation.x = -Math.PI * 0.26;
+    rightArmRig.arm.rotation.z = -0.03;
+    rightArmRig.forearm.rotation.x = -Math.PI * 0.30;
+    rightArmRig.forearm.rotation.z = 0;
   }
 
   return {
     group,
     bodyGroup,
+    hipsGroup,
+    spineGroup,
     torsoMesh,
     headGroup,
     leftArm: leftArmRig.arm,
@@ -340,6 +582,8 @@ export function createPlayerCharacter(options?: {
     rightLeg: rightLegRig.leg,
     leftShin: leftLegRig.shin,
     rightShin: rightLegRig.shin,
+    leftFoot: leftLegRig.foot,
+    rightFoot: rightLegRig.foot,
   };
 }
 
@@ -1227,7 +1471,22 @@ export function createShaniwarWada(textures: ProceduralTextureSet): {
     group.add(doorPivot);
   }
 
-  // Ornamental carved jharokha balcony above Dilli Darwaza
+  // Carved pointed Mughal-Maratha arch frame on Dilli Darwaza portal (stays above y=4.6 clearance!)
+  const portalArchL = new THREE.Mesh(new THREE.TorusGeometry(2.4, 0.28, 8, 18, Math.PI), brickMat);
+  portalArchL.position.set(0, 3.65, 12.52);
+  const portalCrown = new THREE.Mesh(new THREE.ConeGeometry(0.95, 1.35, 4), brassMat);
+  portalCrown.rotation.y = Math.PI / 4;
+  portalCrown.position.set(0, 6.4, 12.55);
+  group.add(portalArchL, portalCrown);
+
+  // Carved stone corbel brackets supporting Nagarkhana jharokha balcony
+  for (const bx of [-2.1, -0.7, 0.7, 2.1]) {
+    const bracket = new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.75, 0.95), woodMat);
+    bracket.position.set(bx, 7.28, 12.1);
+    group.add(bracket);
+  }
+
+  // Ornamental carved Nagarkhana jharokha balcony above Dilli Darwaza
   const jharokha = new THREE.Mesh(
     new THREE.BoxGeometry(5.2, 1.85, 1.25),
     new THREE.MeshStandardMaterial({ color: 0xe6d3b3, roughness: 0.72 })
@@ -1244,7 +1503,9 @@ export function createShaniwarWada(textures: ProceduralTextureSet): {
   for (const ax of [-1.45, 0, 1.45]) {
     const win = new THREE.Mesh(new THREE.BoxGeometry(0.85, 1.15, 0.14), archDarkMat);
     win.position.set(ax, 8.55, 12.76);
-    group.add(win);
+    const archRim = new THREE.Mesh(new THREE.TorusGeometry(0.44, 0.08, 6, 12, Math.PI), brassMat);
+    archRim.position.set(ax, 9.0, 12.79);
+    group.add(win, archRim);
   }
 
   const gateRoof = new THREE.Mesh(new THREE.ConeGeometry(3.8, 1.9, 4), brickMat);
@@ -1260,6 +1521,17 @@ export function createShaniwarWada(textures: ProceduralTextureSet): {
   courtyardFloor.position.set(0, 0.0, 0);
   courtyardFloor.receiveShadow = true;
   group.add(courtyardFloor);
+
+  // Historic 7-storey palace foundation plinth outlines flanking inner courtyard
+  for (const [tx, tz, tw, td] of [
+    [-6.6, -2.5, 4.4, 7.2],
+    [6.6, -2.5, 4.4, 7.2],
+  ]) {
+    const plinthOutline = new THREE.Mesh(new THREE.BoxGeometry(tw, 0.24, td), brickMat);
+    plinthOutline.position.set(tx, 0.22, tz);
+    plinthOutline.receiveShadow = true;
+    group.add(plinthOutline);
+  }
 
   const rampSlab = new THREE.Mesh(new THREE.BoxGeometry(4.8, 0.18, 3.2), paverMat);
   rampSlab.position.set(0, 0.02, 11.0);
@@ -1288,6 +1560,14 @@ export function createShaniwarWada(textures: ProceduralTextureSet): {
   const lotusCap = new THREE.Mesh(new THREE.CylinderGeometry(0.85, 0.35, 0.32, 12), brassMat);
   lotusCap.position.set(0, 1.85, -0.5);
   group.add(lotusPedestal, lotusCap);
+  for (let p = 0; p < 16; p++) {
+    const pa = (p / 16) * Math.PI * 2;
+    const petal = new THREE.Mesh(new THREE.ConeGeometry(0.18, 0.46, 5), brassMat);
+    petal.position.set(Math.cos(pa) * 0.95, 1.72, -0.5 + Math.sin(pa) * 0.95);
+    petal.rotation.z = -Math.cos(pa) * 0.65;
+    petal.rotation.x = Math.sin(pa) * 0.65;
+    group.add(petal);
+  }
 
   // Peshwa Wooden Pillared Durbar Colonnade Dais at back wall (matches wada-durbar-dais collider!)
   const dais = new THREE.Mesh(new THREE.BoxGeometry(13.4, 0.72, 2.4), basaltMat);
@@ -1410,7 +1690,15 @@ export function createDagdushethTemple(textures: ProceduralTextureSet): THREE.Gr
   hallCeiling.castShadow = true;
   group.add(hallCeiling);
 
-  // Carved golden pillars flanking North archway & interior mandap
+  // Red ceremonial entrance carpet runner leading straight to Ganpati throne
+  const carpet = new THREE.Mesh(
+    new THREE.BoxGeometry(2.2, 0.04, 8.2),
+    new THREE.MeshStandardMaterial({ color: 0x991b1b, roughness: 0.92 })
+  );
+  carpet.position.set(0, 0.41, -1.6);
+  group.add(carpet);
+
+  // Carved golden pillars flanking North archway & interior mandap + ornate Torana arch
   for (const sx of [-2.15, 2.15]) {
     const pillar = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.34, 5.4, 12), goldMat);
     pillar.position.set(sx, 3.1, -5.8);
@@ -1422,14 +1710,13 @@ export function createDagdushethTemple(textures: ProceduralTextureSet): THREE.Gr
     group.add(innerPillar);
   }
 
-  // Carved upper entrance beam + hanging brass temple bells + marigold toran garland
   const lintel = new THREE.Mesh(new THREE.BoxGeometry(4.6, 1.15, 1.65), goldMat);
   lintel.position.set(0, 5.35, -5.5);
-  group.add(lintel);
-
+  const archTorana = new THREE.Mesh(new THREE.TorusGeometry(2.05, 0.2, 8, 22, Math.PI), goldMat);
+  archTorana.position.set(0, 3.85, -6.3);
   const garland = new THREE.Mesh(new THREE.TorusGeometry(2.1, 0.2, 8, 20, Math.PI), marigoldMat);
-  garland.position.set(0, 3.7, -6.35);
-  group.add(garland);
+  garland.position.set(0, 3.55, -6.42);
+  group.add(lintel, archTorana, garland);
 
   for (const bx of [-0.7, 0.7]) {
     const bellChain = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.03, 0.9, 6), goldMat);
@@ -1440,17 +1727,15 @@ export function createDagdushethTemple(textures: ProceduralTextureSet): THREE.Gr
   }
 
   // --- GARBHAGRIHA INNER SANCTUM: CARVED LOTUS THRONE, GOLDEN GANESHA MURTI & OIL LAMPS ---
-  // Altar platform matches dag-throne collider (z = 2.2..4.6 relative to center (34, 38))
   const altarBase = new THREE.Mesh(new THREE.BoxGeometry(3.6, 1.05, 2.1), stoneMat);
   altarBase.position.set(0, 0.92, 3.4);
   altarBase.receiveShadow = true;
   group.add(altarBase);
 
-  const goldenMakhar = new THREE.Mesh(new THREE.TorusGeometry(1.55, 0.16, 10, 22, Math.PI), goldMat);
-  goldenMakhar.position.set(0, 2.5, 4.1);
+  const goldenMakhar = new THREE.Mesh(new THREE.TorusGeometry(1.75, 0.18, 10, 24, Math.PI), goldMat);
+  goldenMakhar.position.set(0, 2.55, 4.1);
   group.add(goldenMakhar);
 
-  // Sculpted Golden Ganpati Idol on Lotus Seat
   const idolGroup = new THREE.Group();
   idolGroup.position.set(0, 1.46, 3.45);
   const lotusSeat = new THREE.Mesh(new THREE.CylinderGeometry(0.95, 1.1, 0.28, 16), goldMat);
@@ -1471,14 +1756,16 @@ export function createDagdushethTemple(textures: ProceduralTextureSet): THREE.Gr
     const ear = new THREE.Mesh(new THREE.SphereGeometry(0.24, 10, 8), goldMat);
     ear.scale.set(0.32, 1.25, 0.85);
     ear.position.set(ex, 1.84, 0.04);
-    idolGroup.add(ear);
+    const armBless = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.1, 0.62, 8), goldMat);
+    armBless.position.set(ex * 1.18, 1.16, -0.14);
+    armBless.rotation.z = ex > 0 ? -0.42 : 0.42;
+    idolGroup.add(ear, armBless);
   }
-  const crown = new THREE.Mesh(new THREE.ConeGeometry(0.28, 0.62, 10), goldMat);
-  crown.position.set(0, 2.42, 0.04);
+  const crown = new THREE.Mesh(new THREE.ConeGeometry(0.28, 0.72, 10), goldMat);
+  crown.position.set(0, 2.48, 0.04);
   idolGroup.add(lotusSeat, legsDhoti, torso, head, trunk, crown);
   group.add(idolGroup);
 
-  // Brass standing Samai oil lamps flanking sanctum throne
   for (const lx of [-1.65, 1.65]) {
     const stand = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.22, 1.25, 10), goldMat);
     stand.position.set(lx, 1.02, 2.55);
@@ -1489,7 +1776,7 @@ export function createDagdushethTemple(textures: ProceduralTextureSet): THREE.Gr
     group.add(stand, diyaBowl, flame);
   }
 
-  // Layered golden Shikhara spire (classic stepped Maratha-Nagara silhouette rising cleanly above ceiling)
+  // Layered Maratha-Nagara Shikhara spire with corner Urushringa mini-spires
   const tiers = [
     { w: 7.4, h: 1.6, y: 7.3 },
     { w: 5.6, h: 1.8, y: 9.0 },
@@ -1509,8 +1796,8 @@ export function createDagdushethTemple(textures: ProceduralTextureSet): THREE.Gr
 
   const dome = new THREE.Mesh(new THREE.SphereGeometry(1.5, 16, 12), goldMat);
   dome.position.set(0, 13.8, 0.6);
-  const kalash = new THREE.Mesh(new THREE.ConeGeometry(0.42, 1.8, 10), goldMat);
-  kalash.position.set(0, 15.7, 0.6);
+  const kalash = new THREE.Mesh(new THREE.ConeGeometry(0.42, 1.95, 10), goldMat);
+  kalash.position.set(0, 15.75, 0.6);
   group.add(dome, kalash);
 
   for (const [cx, cz] of [
@@ -1518,8 +1805,9 @@ export function createDagdushethTemple(textures: ProceduralTextureSet): THREE.Gr
     [3.4, -3.4],
     [-3.4, 4.2],
     [3.4, 4.2],
+    [0, -4.6],
   ]) {
-    const ms = new THREE.Mesh(new THREE.ConeGeometry(0.85, 2.4, 6), goldMat);
+    const ms = new THREE.Mesh(new THREE.ConeGeometry(0.85, 2.5, 6), goldMat);
     ms.position.set(cx, 7.7, cz);
     group.add(ms);
   }
@@ -1588,19 +1876,41 @@ export function createAgaKhanPalace(textures: ProceduralTextureSet): THREE.Group
   roof.position.set(0, 8.4, -1);
   group.add(roof);
 
-  // Italianate colonnade arches along front facade
+  // Grand projecting Italianate center portico & two-tier veranda arches
+  const midBelt = new THREE.Mesh(new THREE.BoxGeometry(19.6, 0.36, 13.1), trimMat);
+  midBelt.position.set(0, 3.8, -1);
+  const portico = new THREE.Mesh(new THREE.BoxGeometry(6.8, 7.8, 2.4), creamMat);
+  portico.position.set(0, 3.9, 6.2);
+  portico.castShadow = true;
+  group.add(midBelt, portico);
+
   for (let i = -3; i <= 3; i++) {
     const ax = i * 2.4;
-    const voidLower = new THREE.Mesh(new THREE.BoxGeometry(1.45, 2.7, 0.3), archVoidMat);
-    voidLower.position.set(ax, 1.5, 5.26);
-    group.add(voidLower);
-
-    const voidUpper = new THREE.Mesh(new THREE.BoxGeometry(1.35, 2.2, 0.3), archVoidMat);
+    const voidLower = new THREE.Mesh(new THREE.BoxGeometry(1.45, 2.75, 0.35), archVoidMat);
+    voidLower.position.set(ax, 1.45, 5.26);
+    const archLower = new THREE.Mesh(new THREE.TorusGeometry(0.72, 0.12, 6, 12, Math.PI), trimMat);
+    archLower.position.set(ax, 2.82, 5.32);
+    const voidUpper = new THREE.Mesh(new THREE.BoxGeometry(1.35, 2.25, 0.35), archVoidMat);
     voidUpper.position.set(ax, 5.2, 5.26);
-    group.add(voidUpper);
+    const archUpper = new THREE.Mesh(new THREE.TorusGeometry(0.68, 0.11, 6, 12, Math.PI), trimMat);
+    archUpper.position.set(ax, 6.32, 5.32);
+    const col = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.17, 7.4, 8), creamMat);
+    col.position.set(ax + 1.2, 3.7, 5.45);
+    group.add(voidLower, archLower, voidUpper, archUpper, col);
   }
 
-  // Signature central dome turret pavilion
+  // Corner palace chhatri finials + Signature central dome turret pavilion
+  for (const [cx, cz] of [
+    [-8.6, 4.6],
+    [8.6, 4.6],
+    [-8.6, -6.6],
+    [8.6, -6.6],
+  ]) {
+    const chhatriDome = new THREE.Mesh(new THREE.SphereGeometry(1.05, 12, 10, 0, Math.PI * 2, 0, Math.PI / 2), creamMat);
+    chhatriDome.position.set(cx, 9.0, cz);
+    group.add(chhatriDome);
+  }
+
   const turret = new THREE.Mesh(new THREE.CylinderGeometry(2.6, 2.8, 2.8, 16), creamMat);
   turret.position.set(0, 9.8, -1);
   group.add(turret);
@@ -1616,58 +1926,160 @@ export function createAgaKhanPalace(textures: ProceduralTextureSet): THREE.Group
   return group;
 }
 
-/** 4. Fergusson College Gate & Street-side Vada Pav Stall */
+/** 4. Fergusson College Gate & Street-side Vada Pav Stall (Bombay-Gothic basalt replica) */
 export function createFcCollegeGate(textures: ProceduralTextureSet): THREE.Group {
   const group = new THREE.Group();
   const stoneMat = new THREE.MeshStandardMaterial({
     color: 0xffffff,
     map: textures.basaltMap,
+    normalMap: textures.basaltNormal,
+    normalScale: new THREE.Vector2(1.1, 1.1),
     roughness: 0.85,
   });
-  const brickMat = new THREE.MeshStandardMaterial({ color: 0xa04731, roughness: 0.8 });
-  const ironMat = new THREE.MeshStandardMaterial({ color: 0x222629, roughness: 0.45, metalness: 0.72 });
-  const awningMat = new THREE.MeshStandardMaterial({ color: 0xea580c, roughness: 0.85 });
+  const trimStoneMat = new THREE.MeshStandardMaterial({ color: 0xd9cbb4, roughness: 0.78 });
+  const brickMat = new THREE.MeshStandardMaterial({
+    color: 0x9b412c,
+    map: textures.roofTileMap,
+    normalMap: textures.roofTileNormal,
+    roughness: 0.82,
+  });
+  const slateMat = new THREE.MeshStandardMaterial({ color: 0x3a4046, roughness: 0.72, metalness: 0.25 });
+  const ironMat = new THREE.MeshStandardMaterial({ color: 0x1e2226, roughness: 0.42, metalness: 0.78 });
+  const glassGlowMat = new THREE.MeshStandardMaterial({
+    color: 0x26323f,
+    emissive: 0xffc66d,
+    emissiveIntensity: 0.28,
+    roughness: 0.25,
+    metalness: 0.65,
+  });
+  const awningMat = new THREE.MeshStandardMaterial({ color: 0xea580c, roughness: 0.84 });
 
-  // Twin gothic stone gate towers flanking Laxmi/FC entrance (open road between z=-6..6!)
+  // Twin Bombay-Gothic basalt towers flanking Laxmi/FC entrance (open road between z=-6..6!)
   for (const sz of [-8.2, 8.2]) {
     const tower = new THREE.Mesh(new THREE.BoxGeometry(5.5, 9.2, 5.5), stoneMat);
     tower.position.set(0, 4.6, sz);
     tower.castShadow = true;
+    tower.receiveShadow = true;
     group.add(tower);
 
-    const spire = new THREE.Mesh(new THREE.ConeGeometry(3.4, 3.8, 4), brickMat);
-    spire.rotation.y = Math.PI / 4;
-    spire.position.set(0, 11.0, sz);
-    group.add(spire);
+    // Molded plinth & carved stringcourse cornices
+    const plinth = new THREE.Mesh(new THREE.BoxGeometry(5.95, 1.0, 5.95), trimStoneMat);
+    plinth.position.set(0, 0.5, sz);
+    const corniceMid = new THREE.Mesh(new THREE.BoxGeometry(5.9, 0.34, 5.9), trimStoneMat);
+    corniceMid.position.set(0, 5.1, sz);
+    const corniceTop = new THREE.Mesh(new THREE.BoxGeometry(6.15, 0.42, 6.15), trimStoneMat);
+    corniceTop.position.set(0, 9.15, sz);
+    group.add(plinth, corniceMid, corniceTop);
 
-    // Adjacent red-brick heritage wing
-    const wing = new THREE.Mesh(new THREE.BoxGeometry(6.5, 6.2, 8.2), brickMat);
-    wing.position.set(-4.2, 3.1, sz + (sz < 0 ? -3 : 3));
+    // Gothic corner buttresses
+    for (const bx of [-2.68, 2.68]) {
+      for (const bz of [-2.68, 2.68]) {
+        const buttress = new THREE.Mesh(new THREE.BoxGeometry(0.55, 8.8, 0.55), trimStoneMat);
+        buttress.position.set(bx, 4.4, sz + bz);
+        group.add(buttress);
+      }
+    }
+
+    // Tall Gothic pyramidal spire with brass finial
+    const spire = new THREE.Mesh(new THREE.ConeGeometry(3.45, 4.4, 4), brickMat);
+    spire.rotation.y = Math.PI / 4;
+    spire.position.set(0, 11.4, sz);
+    spire.castShadow = true;
+    const finial = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.06, 0.14, 1.2, 8),
+      new THREE.MeshStandardMaterial({ color: 0xe6b43c, metalness: 0.85, roughness: 0.25 })
+    );
+    finial.position.set(0, 14.0, sz);
+    group.add(spire, finial);
+
+    // Gothic rose window medallion + pointed lancet slits on road-facing east wall
+    const roseRing = new THREE.Mesh(new THREE.TorusGeometry(0.88, 0.14, 8, 20), trimStoneMat);
+    roseRing.rotation.y = Math.PI / 2;
+    roseRing.position.set(2.8, 7.1, sz);
+    const roseGlass = new THREE.Mesh(new THREE.CircleGeometry(0.8, 16), glassGlowMat);
+    roseGlass.rotation.y = Math.PI / 2;
+    roseGlass.position.set(2.77, 7.1, sz);
+    group.add(roseRing, roseGlass);
+
+    for (const lz of [-1.25, 0, 1.25]) {
+      const lancet = new THREE.Mesh(new THREE.BoxGeometry(0.14, 2.1, 0.52), glassGlowMat);
+      lancet.position.set(2.76, 3.0, sz + lz);
+      const lancetHood = new THREE.Mesh(new THREE.ConeGeometry(0.38, 0.58, 3), trimStoneMat);
+      lancetHood.rotation.y = Math.PI / 2;
+      lancetHood.position.set(2.8, 4.25, sz + lz);
+      group.add(lancet, lancetHood);
+    }
+
+    // Adjacent red-brick & basalt heritage academic wing with pitched tiled roof & dormer gables
+    const wingZ = sz + (sz < 0 ? -3 : 3);
+    const wing = new THREE.Mesh(new THREE.BoxGeometry(6.5, 6.2, 8.2), stoneMat);
+    wing.position.set(-4.2, 3.1, wingZ);
     wing.castShadow = true;
+    wing.receiveShadow = true;
     group.add(wing);
+
+    const wingCornice = new THREE.Mesh(new THREE.BoxGeometry(6.85, 0.32, 8.5), trimStoneMat);
+    wingCornice.position.set(-4.2, 6.15, wingZ);
+    const wingRoof = new THREE.Mesh(new THREE.ConeGeometry(5.6, 2.2, 4), brickMat);
+    wingRoof.rotation.y = Math.PI / 4;
+    wingRoof.scale.set(0.86, 1, 1.08);
+    wingRoof.position.set(-4.2, 7.35, wingZ);
+    wingRoof.castShadow = true;
+    group.add(wingCornice, wingRoof);
+
+    // Arched heritage veranda bays along the wing facade
+    for (const wz of [-2.2, 0, 2.2]) {
+      const wPane = new THREE.Mesh(new THREE.BoxGeometry(0.12, 2.0, 1.0), glassGlowMat);
+      wPane.position.set(-0.92, 3.4, wingZ + wz);
+      const wFrame = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.22, 1.2), trimStoneMat);
+      wFrame.position.set(-0.9, 4.5, wingZ + wz);
+      group.add(wPane, wFrame);
+    }
+
+    // Open decorative wrought-iron gate leaf tucked cleanly against inner tower face
+    const gateLeaf = new THREE.Mesh(new THREE.BoxGeometry(0.16, 3.8, 2.0), ironMat);
+    gateLeaf.position.set(1.2, 1.9, sz + (sz < 0 ? 3.05 : -3.05));
+    group.add(gateLeaf);
   }
 
-  // Overhead Gothic wrought-iron heritage arch connecting twin towers
-  const archBeam = new THREE.Mesh(new THREE.BoxGeometry(1.4, 1.3, 12.2), ironMat);
-  archBeam.position.set(1.2, 8.1, 0);
-  group.add(archBeam);
-
-  const archCurve = new THREE.Mesh(new THREE.TorusGeometry(5.6, 0.28, 8, 22, Math.PI), ironMat);
+  // Overhead Gothic wrought-iron heritage arch + crest medallion connecting twin towers
+  const archBeam = new THREE.Mesh(new THREE.BoxGeometry(1.0, 0.95, 12.2), ironMat);
+  archBeam.position.set(1.2, 8.2, 0);
+  const archCurve = new THREE.Mesh(new THREE.TorusGeometry(5.6, 0.26, 8, 24, Math.PI), ironMat);
   archCurve.rotation.y = Math.PI / 2;
   archCurve.position.set(1.2, 7.6, 0);
-  group.add(archCurve);
+  const archInner = new THREE.Mesh(new THREE.TorusGeometry(4.9, 0.14, 6, 22, Math.PI), ironMat);
+  archInner.rotation.y = Math.PI / 2;
+  archInner.position.set(1.2, 7.6, 0);
+  const crestPlate = new THREE.Mesh(
+    new THREE.BoxGeometry(0.32, 1.05, 5.2),
+    new THREE.MeshStandardMaterial({ color: 0x16382b, roughness: 0.42, metalness: 0.35 })
+  );
+  crestPlate.position.set(1.2, 8.95, 0);
+  const crestTrim = new THREE.Mesh(
+    new THREE.BoxGeometry(0.36, 0.12, 5.4),
+    new THREE.MeshStandardMaterial({ color: 0xf4c44e, roughness: 0.3, metalness: 0.8 })
+  );
+  crestTrim.position.set(1.2, 9.48, 0);
+  const crestTrimLow = crestTrim.clone();
+  crestTrimLow.position.y = 8.42;
+  group.add(archBeam, archCurve, archInner, crestPlate, crestTrim, crestTrimLow);
 
   // Cute FC Road Vada Pav & Cutting Chai stall near south tower
-  const stall = new THREE.Mesh(new THREE.BoxGeometry(2.6, 2.2, 3.6), new THREE.MeshStandardMaterial({
-    color: 0xf4e4cb,
-    roughness: 0.78,
-  }));
+  const stall = new THREE.Mesh(
+    new THREE.BoxGeometry(2.6, 2.2, 3.6),
+    new THREE.MeshStandardMaterial({ color: 0xf4e4cb, roughness: 0.78 })
+  );
   stall.position.set(5.2, 1.1, 9.5);
-  group.add(stall);
-  const stallRoof = new THREE.Mesh(new THREE.BoxGeometry(3.2, 0.18, 4.2), awningMat);
-  stallRoof.position.set(5.2, 2.5, 9.5);
+  stall.castShadow = true;
+  const counter = new THREE.Mesh(new THREE.BoxGeometry(0.7, 0.95, 3.4), slateMat);
+  counter.position.set(6.55, 0.52, 9.5);
+  const stallSign = new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.52, 3.4), awningMat);
+  stallSign.position.set(6.5, 2.25, 9.5);
+  const stallRoof = new THREE.Mesh(new THREE.BoxGeometry(3.4, 0.18, 4.3), awningMat);
+  stallRoof.position.set(5.3, 2.55, 9.5);
   stallRoof.rotation.z = -0.15;
-  group.add(stallRoof);
+  group.add(stall, counter, stallSign, stallRoof);
 
   return group;
 }
@@ -1735,8 +2147,15 @@ export function createWadaHouse(block: WadaBlock, textures: ProceduralTextureSet
     normalScale: new THREE.Vector2(0.95, 0.95),
     roughness: 0.8,
   });
-  const winMat = new THREE.MeshStandardMaterial({ color: 0x382d26, roughness: 0.4 });
+  const winMat = new THREE.MeshStandardMaterial({
+    color: 0x382d26,
+    emissive: 0xffb357,
+    emissiveIntensity: 1.45,
+    roughness: 0.34,
+  });
+  const shutterMat = new THREE.MeshStandardMaterial({ color: 0x4b5563, roughness: 0.65, metalness: 0.35 });
   const trimMat = new THREE.MeshStandardMaterial({ color: 0x5c3a21, roughness: 0.78 });
+  const frameMat = new THREE.MeshStandardMaterial({ color: 0xf2e4cc, roughness: 0.72 });
 
   const body = new THREE.Mesh(new THREE.BoxGeometry(block.w, block.h, block.d), wallMat);
   body.position.y = block.h / 2;
@@ -1744,9 +2163,20 @@ export function createWadaHouse(block: WadaBlock, textures: ProceduralTextureSet
   body.receiveShadow = true;
   group.add(body);
 
-  // Sloped hipped terracotta roof
-  const roofH = 1.65;
-  const roofGeo = new THREE.ConeGeometry(Math.max(block.w, block.d) * 0.76, roofH, 4);
+  const { archGeo, finialGeo, tankGeo } = getWadaSharedGeos();
+
+  // Mid-level Maratha plaster belt molding + flared rooftop eave cornice
+  const belt = new THREE.Mesh(new THREE.BoxGeometry(block.w + 0.26, 0.22, block.d + 0.26), trimMat);
+  belt.position.y = block.h * 0.49;
+  const eaveCornice = new THREE.Mesh(new THREE.BoxGeometry(block.w + 0.56, 0.26, block.d + 0.56), trimMat);
+  eaveCornice.position.y = block.h - 0.06;
+  const eaveStep = new THREE.Mesh(new THREE.BoxGeometry(block.w + 0.34, 0.16, block.d + 0.34), frameMat);
+  eaveStep.position.y = block.h - 0.26;
+  group.add(belt, eaveCornice, eaveStep);
+
+  // Sloped hipped terracotta roof with ridge cap + lathe-turned finial spires
+  const roofH = 1.78;
+  const roofGeo = new THREE.ConeGeometry(Math.max(block.w, block.d) * 0.78, roofH, 4);
   roofGeo.rotateY(Math.PI / 4);
   const roof = new THREE.Mesh(roofGeo, roofMat);
   roof.scale.set(block.w / Math.max(block.w, block.d), 1, block.d / Math.max(block.w, block.d));
@@ -1754,23 +2184,80 @@ export function createWadaHouse(block: WadaBlock, textures: ProceduralTextureSet
   roof.castShadow = true;
   group.add(roof);
 
-  // Timber balcony rail on front face
-  const balcony = new THREE.Mesh(new THREE.BoxGeometry(block.w * 0.78, 0.24, 0.65), trimMat);
-  balcony.position.set(0, block.h * 0.52, block.d / 2 + 0.28);
-  group.add(balcony);
+  const ridge = new THREE.Mesh(new THREE.BoxGeometry(Math.max(0.9, block.w * 0.28), 0.22, Math.max(0.4, block.d * 0.18)), trimMat);
+  ridge.position.y = block.h + roofH * 0.92;
+  group.add(ridge);
 
-  // Upper wooden shuttered windows on front & back facades
+  const finialMat = new THREE.MeshStandardMaterial({ color: 0xb45309, roughness: 0.58, metalness: 0.18 });
+  const finial = new THREE.Mesh(finialGeo, finialMat);
+  finial.position.y = block.h + roofH * 0.98;
+  group.add(finial);
+
+  // Authentic rooftop ribbed Sintex overhead water tank on alternate Pune wadas
+  const hashVal = Math.abs(Math.round(block.x * 3 + block.z * 7));
+  if (hashVal % 2 === 0) {
+    const tankMat = new THREE.MeshStandardMaterial({
+      color: hashVal % 4 === 0 ? 0x1e293b : 0x0284c7,
+      roughness: 0.52,
+      metalness: 0.12,
+    });
+    const tank = new THREE.Mesh(tankGeo, tankMat);
+    tank.scale.setScalar(0.88);
+    tank.position.set(block.w * 0.24, block.h + 0.08, -block.d * 0.22);
+    group.add(tank);
+  }
+
+  // Timber balcony rail + carved brackets on front face
+  const balcony = new THREE.Mesh(new THREE.BoxGeometry(block.w * 0.78, 0.24, 0.72), trimMat);
+  balcony.position.set(0, block.h * 0.51, block.d / 2 + 0.3);
+  const balRail = new THREE.Mesh(new THREE.BoxGeometry(block.w * 0.78, 0.14, 0.1), trimMat);
+  balRail.position.set(0, block.h * 0.51 + 0.72, block.d / 2 + 0.6);
+  group.add(balcony, balRail);
+
+  const numBrackets = Math.max(2, Math.floor(block.w / 3.4));
+  for (let i = 0; i < numBrackets; i++) {
+    const bx = -block.w * 0.34 + (numBrackets > 1 ? (i / (numBrackets - 1)) * block.w * 0.68 : 0);
+    const bracket = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.52, 0.52), trimMat);
+    bracket.position.set(bx, block.h * 0.47, block.d / 2 + 0.22);
+    group.add(bracket);
+    const post = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.7, 0.1), trimMat);
+    post.position.set(bx, block.h * 0.51 + 0.38, block.d / 2 + 0.6);
+    group.add(post);
+  }
+
+  // Upper wooden shuttered windows with cream surrounds + angled chajja rain hoods
   const numWins = Math.max(2, Math.floor(block.w / 3.2));
   for (let i = 0; i < numWins; i++) {
     const wx = -block.w * 0.32 + (numWins > 1 ? (i / (numWins - 1)) * block.w * 0.64 : 0);
-    const winFront = new THREE.Mesh(new THREE.PlaneGeometry(0.95, 1.35), winMat);
-    winFront.position.set(wx, block.h * 0.72, block.d / 2 + 0.03);
-    group.add(winFront);
+    const fFrame = new THREE.Mesh(new THREE.BoxGeometry(1.16, 1.56, 0.08), frameMat);
+    fFrame.position.set(wx, block.h * 0.72, block.d / 2 + 0.02);
+    const winFront = new THREE.Mesh(new THREE.PlaneGeometry(0.92, 1.32), winMat);
+    winFront.position.set(wx, block.h * 0.72, block.d / 2 + 0.07);
+    const fChajja = new THREE.Mesh(new THREE.BoxGeometry(1.42, 0.1, 0.42), frameMat);
+    fChajja.position.set(wx, block.h * 0.72 + 0.84, block.d / 2 + 0.2);
+    fChajja.rotation.x = 0.26;
+    group.add(fFrame, winFront, fChajja);
 
-    const winBack = new THREE.Mesh(new THREE.PlaneGeometry(0.95, 1.35), winMat);
+    const bFrame = new THREE.Mesh(new THREE.BoxGeometry(1.16, 1.56, 0.08), frameMat);
+    bFrame.position.set(wx, block.h * 0.72, -block.d / 2 - 0.02);
+    const winBack = new THREE.Mesh(new THREE.PlaneGeometry(0.92, 1.32), winMat);
     winBack.rotation.y = Math.PI;
-    winBack.position.set(wx, block.h * 0.72, -block.d / 2 - 0.03);
-    group.add(winBack);
+    winBack.position.set(wx, block.h * 0.72, -block.d / 2 - 0.07);
+    group.add(bFrame, winBack);
+  }
+
+  // Ground-floor Pune shop shutters framed by beveled pointed Maratha archways!
+  const shopCount = Math.max(1, Math.floor(block.w / 4.2));
+  for (let i = 0; i < shopCount; i++) {
+    const sx = -block.w * 0.28 + (shopCount > 1 ? (i / (shopCount - 1)) * block.w * 0.56 : 0);
+    const archSurround = new THREE.Mesh(archGeo, frameMat);
+    archSurround.position.set(sx, 0.45, block.d / 2 + 0.06);
+    const door = new THREE.Mesh(
+      new THREE.PlaneGeometry(1.85, 2.2),
+      i === 0 ? winMat : shutterMat
+    );
+    door.position.set(sx, 1.48, block.d / 2 + 0.03);
+    group.add(door, archSurround);
   }
 
   // Side windows so no Wada building ever looks like a blank wall
@@ -1779,32 +2266,38 @@ export function createWadaHouse(block: WadaBlock, textures: ProceduralTextureSet
     const wz = -block.d * 0.28 + (sideWins > 1 ? (i / (sideWins - 1)) * block.d * 0.56 : 0);
     const winRight = new THREE.Mesh(new THREE.PlaneGeometry(0.95, 1.3), winMat);
     winRight.rotation.y = Math.PI / 2;
-    winRight.position.set(block.w / 2 + 0.03, block.h * 0.72, wz);
+    winRight.position.set(block.w / 2 + 0.04, block.h * 0.72, wz);
     group.add(winRight);
 
     const winLeft = new THREE.Mesh(new THREE.PlaneGeometry(0.95, 1.3), winMat);
     winLeft.rotation.y = -Math.PI / 2;
-    winLeft.position.set(-block.w / 2 - 0.03, block.h * 0.72, wz);
+    winLeft.position.set(-block.w / 2 - 0.04, block.h * 0.72, wz);
     group.add(winLeft);
   }
 
   // Dark plinth foundation band grounding the building firmly
   const plinth = new THREE.Mesh(
-    new THREE.BoxGeometry(block.w + 0.16, 0.55, block.d + 0.16),
+    new THREE.BoxGeometry(block.w + 0.2, 0.55, block.d + 0.2),
     new THREE.MeshStandardMaterial({ color: 0x5c4f44, roughness: 0.94 })
   );
   plinth.position.y = 0.27;
   group.add(plinth);
 
-  // Ground floor market awning
+  // Ground floor market awning + fascia signboard
   if (block.hasAwning) {
+    const awColor = block.awningColor ?? '#d97706';
     const awning = new THREE.Mesh(
-      new THREE.BoxGeometry(block.w * 0.85, 0.14, 1.4),
-      new THREE.MeshStandardMaterial({ color: block.awningColor ?? '#d97706', roughness: 0.88 })
+      new THREE.BoxGeometry(block.w * 0.88, 0.14, 1.45),
+      new THREE.MeshStandardMaterial({ color: awColor, roughness: 0.85 })
     );
-    awning.position.set(0, 2.75, block.d / 2 + 0.6);
+    awning.position.set(0, 2.86, block.d / 2 + 0.68);
     awning.rotation.x = 0.28;
-    group.add(awning);
+    const signboard = new THREE.Mesh(
+      new THREE.BoxGeometry(block.w * 0.64, 0.48, 0.12),
+      new THREE.MeshStandardMaterial({ color: 0xfef3c7, emissive: 0xfde68a, emissiveIntensity: 1.15, roughness: 0.48 })
+    );
+    signboard.position.set(0, 3.28, block.d / 2 + 0.12);
+    group.add(awning, signboard);
   }
 
   group.position.set(block.x, 0, block.z);
@@ -1923,31 +2416,53 @@ export function createRailwayStation(textures: ProceduralTextureSet): THREE.Grou
   platform.position.set(0, 0.45, 5.2);
   group.add(platform);
 
-  // Front arched portico windows facing North (-Z toward Laxmi–Camp Rd)
+  // Front arched portico windows & projecting center gable facing North (-Z toward Laxmi–Camp Rd)
   for (let i = -5; i <= 5; i++) {
     const wx = i * 3.3;
     const arch = new THREE.Mesh(new THREE.BoxGeometry(1.75, 3.6, 0.3), archMat);
     arch.position.set(wx, 2.0, -8.02);
-    group.add(arch);
+    const archTop = new THREE.Mesh(new THREE.TorusGeometry(0.88, 0.14, 6, 12, Math.PI), rustMat);
+    archTop.position.set(wx, 3.8, -8.04);
+    const upperWin = new THREE.Mesh(new THREE.BoxGeometry(1.4, 1.8, 0.28), archMat);
+    upperWin.position.set(wx, 6.1, -8.02);
+    group.add(arch, archTop, upperWin);
   }
 
-  // Signature central Clock Tower rising above Pune Junction!
-  const tower = new THREE.Mesh(new THREE.BoxGeometry(7.2, 14.5, 6.8), creamMat);
-  tower.position.set(0, 7.25, -2.4);
+  // Indo-Saracenic Station Chhatri Clock Tower + Express Train on Platform!
+  const tower = new THREE.Mesh(new THREE.BoxGeometry(7.2, 15.2, 6.8), creamMat);
+  tower.position.set(0, 7.6, -2.4);
   tower.castShadow = true;
   group.add(tower);
 
-  const towerRoof = new THREE.Mesh(new THREE.ConeGeometry(5.2, 4.2, 4), rustMat);
-  towerRoof.rotation.y = Math.PI / 4;
-  towerRoof.position.set(0, 16.5, -2.4);
-  group.add(towerRoof);
+  const lantern = new THREE.Mesh(new THREE.CylinderGeometry(2.6, 2.8, 2.2, 8), creamMat);
+  lantern.position.set(0, 16.0, -2.4);
+  const towerRoof = new THREE.Mesh(new THREE.SphereGeometry(2.7, 14, 10, 0, Math.PI * 2, 0, Math.PI / 2), rustMat);
+  towerRoof.position.set(0, 17.0, -2.4);
+  group.add(lantern, towerRoof);
 
   // Glowing heritage clock faces on North & South sides
   for (const sz of [-5.88, 1.08]) {
     const dial = new THREE.Mesh(new THREE.CircleGeometry(1.5, 16), clockMat);
-    dial.position.set(0, 11.4, sz);
+    dial.position.set(0, 11.8, sz);
     if (sz < 0) dial.rotation.y = Math.PI;
     group.add(dial);
+  }
+
+  // Parked Indian Railways Express Train (WAP Engine + Blue LHB Coaches) on Platform!
+  const locoMat = new THREE.MeshStandardMaterial({ color: 0xdc2626, roughness: 0.42 });
+  const coachMat = new THREE.MeshStandardMaterial({ color: 0x1d4ed8, roughness: 0.46 });
+  const stripeCoachMat = new THREE.MeshStandardMaterial({ color: 0xfacc15, roughness: 0.5 });
+  const loco = new THREE.Mesh(new THREE.BoxGeometry(10.5, 3.2, 2.6), locoMat);
+  loco.position.set(-12, 2.4, 5.4);
+  loco.castShadow = true;
+  group.add(loco);
+  for (const cx of [-0.5, 11.5]) {
+    const coach = new THREE.Mesh(new THREE.BoxGeometry(11.2, 3.1, 2.6), coachMat);
+    coach.position.set(cx, 2.35, 5.4);
+    coach.castShadow = true;
+    const bandC = new THREE.Mesh(new THREE.BoxGeometry(11.26, 0.42, 2.64), stripeCoachMat);
+    bandC.position.set(cx, 2.5, 5.4);
+    group.add(coach, bandC);
   }
 
   return group;
@@ -2108,7 +2623,7 @@ export function createSarasbaugIslandTemple(): THREE.Group {
   return group;
 }
 
-/** 10. Hinjewadi IT Park Reflective Glass Tower */
+/** 10. Pune Modern IT Park & Skyscraper Curtain-Wall Tower */
 export function createGlassTower(
   w: number,
   d: number,
@@ -2117,38 +2632,161 @@ export function createGlassTower(
   accentColor: string
 ): THREE.Group {
   const group = new THREE.Group();
+  const isMega = h >= 36;
   const glassMat = new THREE.MeshPhysicalMaterial({
     color: glassColor,
     roughness: 0.12,
-    metalness: 0.72,
+    metalness: 0.78,
     clearcoat: 1.0,
-    clearcoatRoughness: 0.1,
+    clearcoatRoughness: 0.08,
   });
   const frameMat = new THREE.MeshStandardMaterial({
     color: accentColor,
-    roughness: 0.32,
-    metalness: 0.58,
+    roughness: 0.3,
+    metalness: 0.62,
+  });
+  const podiumMat = new THREE.MeshStandardMaterial({
+    color: 0x2f3742,
+    roughness: 0.52,
+    metalness: 0.38,
+  });
+  const lobbyGlowMat = new THREE.MeshStandardMaterial({
+    color: 0xfff1cc,
+    emissive: 0xffc86b,
+    emissiveIntensity: 0.45,
+    roughness: 0.25,
+  });
+  const officeStripMat = new THREE.MeshStandardMaterial({
+    color: 0xe6f4ff,
+    emissive: 0x93c5fd,
+    emissiveIntensity: 0.22,
+    roughness: 0.2,
   });
 
-  const core = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), glassMat);
-  core.position.y = h * 0.5;
-  core.castShadow = true;
-  core.receiveShadow = true;
-  group.add(core);
+  // Double-height grand lobby podium anchoring skyscraper
+  const podiumH = isMega ? 5.6 : 4.2;
+  const podium = new THREE.Mesh(new THREE.BoxGeometry(w + 0.35, podiumH, d + 0.35), podiumMat);
+  podium.position.y = podiumH * 0.5;
+  podium.castShadow = true;
+  podium.receiveShadow = true;
+  group.add(podium);
 
-  // Horizontal aluminum floor bands for unmistakable high-rise curtain-wall read
-  const bands = Math.max(3, Math.floor(h / 4.2));
-  for (let i = 1; i <= bands; i++) {
-    const y = (i / (bands + 0.3)) * h;
-    const band = new THREE.Mesh(new THREE.BoxGeometry(w + 0.25, 0.32, d + 0.25), frameMat);
+  // Warm illuminated ground lobby glazing
+  const lobbyBand = new THREE.Mesh(new THREE.BoxGeometry(w + 0.42, podiumH * 0.62, d + 0.42), lobbyGlowMat);
+  lobbyBand.position.y = podiumH * 0.46;
+  group.add(lobbyBand);
+
+  // Glass canopy marquee on south-facing front entrance
+  const canopy = new THREE.Mesh(new THREE.BoxGeometry(w * 0.54, 0.22, 2.2), frameMat);
+  canopy.position.set(0, podiumH * 0.78, d * 0.5 + 1.0);
+  group.add(canopy);
+
+  // Main shaft — split with architectural setback upper tier on mega skyscrapers
+  const lowerH = isMega ? (h - podiumH) * 0.72 : h - podiumH;
+  const lowerCore = new THREE.Mesh(new THREE.BoxGeometry(w, lowerH, d), glassMat);
+  lowerCore.position.y = podiumH + lowerH * 0.5;
+  lowerCore.castShadow = true;
+  lowerCore.receiveShadow = true;
+  group.add(lowerCore);
+
+  // Horizontal aluminum floor spandrel bands + glowing interior office strips
+  const bandStep = 3.8;
+  const lowerBands = Math.max(3, Math.floor(lowerH / bandStep));
+  for (let i = 1; i <= lowerBands; i++) {
+    const y = podiumH + (i / (lowerBands + 0.15)) * lowerH;
+    const band = new THREE.Mesh(new THREE.BoxGeometry(w + 0.24, 0.34, d + 0.24), frameMat);
     band.position.y = y;
     group.add(band);
+    if (i % 2 === 1 && y + 1.35 < podiumH + lowerH) {
+      const strip = new THREE.Mesh(new THREE.BoxGeometry(w + 0.08, 0.85, d + 0.08), officeStripMat);
+      strip.position.y = y + 1.25;
+      group.add(strip);
+    }
   }
 
-  // Rooftop mechanical crown & mast
-  const crown = new THREE.Mesh(new THREE.BoxGeometry(w * 0.65, 1.6, d * 0.65), frameMat);
-  crown.position.y = h + 0.8;
-  group.add(crown);
+  // Vertical curtain-wall mullions on all 4 facades
+  const finCountX = Math.max(3, Math.floor(w / 4.2));
+  for (let i = 0; i < finCountX; i++) {
+    const fx = -w * 0.44 + (finCountX > 1 ? (i / (finCountX - 1)) * w * 0.88 : 0);
+    for (const side of [-1, 1]) {
+      const fin = new THREE.Mesh(new THREE.BoxGeometry(0.24, lowerH, 0.28), frameMat);
+      fin.position.set(fx, podiumH + lowerH * 0.5, side * (d * 0.5 + 0.08));
+      group.add(fin);
+    }
+  }
+  const finCountZ = Math.max(3, Math.floor(d / 4.2));
+  for (let i = 0; i < finCountZ; i++) {
+    const fz = -d * 0.44 + (finCountZ > 1 ? (i / (finCountZ - 1)) * d * 0.88 : 0);
+    for (const side of [-1, 1]) {
+      const fin = new THREE.Mesh(new THREE.BoxGeometry(0.28, lowerH, 0.24), frameMat);
+      fin.position.set(side * (w * 0.5 + 0.08), podiumH + lowerH * 0.5, fz);
+      group.add(fin);
+    }
+  }
+
+  if (isMega) {
+    const upperW = w * 0.78;
+    const upperD = d * 0.78;
+    const upperH = h - podiumH - lowerH;
+    const upperCore = new THREE.Mesh(new THREE.BoxGeometry(upperW, upperH, upperD), glassMat);
+    upperCore.position.y = podiumH + lowerH + upperH * 0.5;
+    upperCore.castShadow = true;
+    group.add(upperCore);
+
+    // Glass setback terrace railing collar
+    const collar = new THREE.Mesh(new THREE.BoxGeometry(w + 0.35, 0.9, d + 0.35), frameMat);
+    collar.position.y = podiumH + lowerH + 0.4;
+    group.add(collar);
+
+    const upperBands = Math.max(2, Math.floor(upperH / 3.8));
+    for (let i = 1; i <= upperBands; i++) {
+      const y = podiumH + lowerH + (i / (upperBands + 0.2)) * upperH;
+      const ub = new THREE.Mesh(new THREE.BoxGeometry(upperW + 0.22, 0.32, upperD + 0.22), frameMat);
+      ub.position.y = y;
+      group.add(ub);
+    }
+
+    // Rooftop crown parapet + illuminated skyline trim + helipad / communications spire
+    const crown = new THREE.Mesh(new THREE.BoxGeometry(upperW * 0.72, 2.2, upperD * 0.72), frameMat);
+    crown.position.y = h + 1.1;
+    const skyGlow = new THREE.Mesh(
+      new THREE.BoxGeometry(upperW + 0.3, 0.45, upperD + 0.3),
+      new THREE.MeshBasicMaterial({ color: 0x38bdf8 })
+    );
+    skyGlow.position.y = h + 0.08;
+    group.add(crown, skyGlow);
+
+    // Communications spire + red aviation warning beacon
+    const spire = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.22, 9.5, 8), frameMat);
+    spire.position.y = h + 6.9;
+    const beacon = new THREE.Mesh(
+      new THREE.SphereGeometry(0.38, 10, 8),
+      new THREE.MeshBasicMaterial({ color: 0xef4444 })
+    );
+    beacon.position.y = h + 11.75;
+    group.add(spire, beacon);
+
+    // Helipad ring painted on top of mechanical crown
+    const heliPad = new THREE.Mesh(
+      new THREE.RingGeometry(2.1, 2.45, 20),
+      new THREE.MeshBasicMaterial({ color: 0xfacc15, side: THREE.DoubleSide })
+    );
+    heliPad.rotation.x = -Math.PI / 2;
+    heliPad.position.y = h + 2.24;
+    group.add(heliPad);
+  } else {
+    // Mid-rise mechanical penthouse & roof trim
+    const crown = new THREE.Mesh(new THREE.BoxGeometry(w * 0.65, 1.8, d * 0.65), frameMat);
+    crown.position.y = h + 0.9;
+    const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.12, 4.2, 6), frameMat);
+    mast.position.set(w * 0.2, h + 3.4, d * 0.15);
+    const beacon = new THREE.Mesh(
+      new THREE.SphereGeometry(0.22, 8, 6),
+      new THREE.MeshBasicMaterial({ color: 0xef4444 })
+    );
+    beacon.position.set(w * 0.2, h + 5.55, d * 0.15);
+    group.add(crown, mast, beacon);
+  }
 
   return group;
 }
@@ -2369,8 +3007,10 @@ export function createLalMahal(textures: ProceduralTextureSet): THREE.Group {
     normalScale: new THREE.Vector2(0.95, 0.95),
     roughness: 0.76,
   });
+  const trimWhiteMat = new THREE.MeshStandardMaterial({ color: 0xf4e8d3, roughness: 0.72 });
   const woodMat = new THREE.MeshStandardMaterial({ color: 0xffffff, map: textures.woodMap, normalMap: textures.woodNormal, roughness: 0.72 });
   const roofMat = new THREE.MeshStandardMaterial({ color: 0x8b3a24, map: textures.roofTileMap, normalMap: textures.roofTileNormal, roughness: 0.82 });
+  const goldMat = new THREE.MeshStandardMaterial({ color: 0xe6b43c, roughness: 0.28, metalness: 0.85 });
   const paverMat = new THREE.MeshStandardMaterial({ color: 0xffffff, map: textures.courtyardMap, normalMap: textures.courtyardNormal, roughness: 0.84 });
 
   const courtyard = new THREE.Mesh(new THREE.BoxGeometry(15.6, 0.16, 13.6), paverMat);
@@ -2388,6 +3028,21 @@ export function createLalMahal(textures: ProceduralTextureSet): THREE.Group {
   const archTop = new THREE.Mesh(new THREE.BoxGeometry(1.8, 2.2, 4.8), redBrickMat);
   archTop.position.set(-7.2, 6.1, 0);
 
+  // Cusped Maratha arch rib & cream cornice on main entrance gate
+  const gateArch = new THREE.Mesh(new THREE.TorusGeometry(2.1, 0.22, 8, 20, Math.PI), trimWhiteMat);
+  gateArch.rotation.y = Math.PI / 2;
+  gateArch.position.set(-8.02, 4.05, 0);
+  const gateCornice = new THREE.Mesh(new THREE.BoxGeometry(2.15, 0.34, 14.3), trimWhiteMat);
+  gateCornice.position.set(-7.2, 6.3, 0);
+  group.add(gateArch, gateCornice);
+
+  // Maratha kangura merlons atop front parapet
+  for (let mz = -6.0; mz <= 6.0; mz += 2.0) {
+    const merlon = new THREE.Mesh(new THREE.BoxGeometry(0.9, 0.8, 0.95), redBrickMat);
+    merlon.position.set(-7.2, 7.15, mz);
+    group.add(merlon);
+  }
+
   const wallN = new THREE.Mesh(new THREE.BoxGeometry(16.0, 6.2, 1.8), redBrickMat);
   wallN.position.set(0, 3.1, -6.1);
   wallN.castShadow = true;
@@ -2402,17 +3057,41 @@ export function createLalMahal(textures: ProceduralTextureSet): THREE.Group {
   hallRoof.rotation.y = Math.PI / 4;
   hallRoof.scale.set(0.75, 1, 1.35);
   hallRoof.position.set(5.0, 8.8, 0);
+  // Twin golden kalash finials on ridge
+  for (const kz of [-2.4, 2.4]) {
+    const kalash = new THREE.Mesh(new THREE.ConeGeometry(0.24, 0.95, 8), goldMat);
+    kalash.position.set(5.0, 10.1, kz);
+    group.add(kalash);
+  }
   group.add(frontN, frontS, archTop, wallN, wallS, hallE, hallRoof);
 
-  // Carved timber balcony Jharokha & colonnade facing inner courtyard
-  const balcony = new THREE.Mesh(new THREE.BoxGeometry(1.4, 0.35, 8.4), woodMat);
+  // Carved timber balcony Jharokha, cusped arches & colonnade facing inner courtyard
+  const balcony = new THREE.Mesh(new THREE.BoxGeometry(1.45, 0.35, 8.8), woodMat);
   balcony.position.set(1.5, 3.9, 0);
-  group.add(balcony);
+  const balRail = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.9, 8.8), woodMat);
+  balRail.position.set(0.84, 4.5, 0);
+  group.add(balcony, balRail);
   for (const pz of [-3.2, 0, 3.2]) {
     const post = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.2, 3.6, 8), woodMat);
     post.position.set(1.7, 1.95, pz);
     group.add(post);
   }
+  for (const az of [-1.6, 1.6]) {
+    const arch = new THREE.Mesh(new THREE.TorusGeometry(1.42, 0.14, 6, 14, Math.PI), trimWhiteMat);
+    arch.rotation.y = Math.PI / 2;
+    arch.position.set(1.75, 2.7, az);
+    group.add(arch);
+  }
+
+  // Saffron Maratha pennant flag at front corner
+  const flagPole = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.08, 3.2, 6), woodMat);
+  flagPole.position.set(-7.2, 8.4, 6.0);
+  const flag = new THREE.Mesh(
+    new THREE.PlaneGeometry(1.6, 0.9),
+    new THREE.MeshStandardMaterial({ color: 0xf97316, side: THREE.DoubleSide })
+  );
+  flag.position.set(-6.4, 9.4, 6.0);
+  group.add(flagPole, flag);
 
   return group;
 }
@@ -2424,6 +3103,7 @@ export function createVishrambaugWada(textures: ProceduralTextureSet): THREE.Gro
   const plasterMat = new THREE.MeshStandardMaterial({ color: 0xe6d4b8, map: textures.sandstoneMap, normalMap: textures.sandstoneNormal, roughness: 0.76 });
   const teakMat = new THREE.MeshStandardMaterial({ color: 0xffffff, map: textures.woodMap, normalMap: textures.woodNormal, roughness: 0.68 });
   const roofMat = new THREE.MeshStandardMaterial({ color: 0x94422a, map: textures.roofTileMap, normalMap: textures.roofTileNormal, roughness: 0.82 });
+  const lanternMat = new THREE.MeshBasicMaterial({ color: 0xffc857 });
   const paverMat = new THREE.MeshStandardMaterial({ color: 0xffffff, map: textures.courtyardMap, normalMap: textures.courtyardNormal, roughness: 0.84 });
 
   const floor = new THREE.Mesh(new THREE.BoxGeometry(13.8, 0.16, 11.8), paverMat);
@@ -2441,12 +3121,35 @@ export function createVishrambaugWada(textures: ProceduralTextureSet): THREE.Gro
   const galleryTop = new THREE.Mesh(new THREE.BoxGeometry(2.0, 2.8, 5.2), teakMat);
   galleryTop.position.set(-6.2, 6.4, 0);
 
-  // Ornate protruding Meghadambari wooden balcony overlooking West road!
-  const meghadambari = new THREE.Mesh(new THREE.BoxGeometry(1.5, 1.9, 4.4), teakMat);
-  meghadambari.position.set(-7.5, 6.4, 0);
-  const meghaRoof = new THREE.Mesh(new THREE.BoxGeometry(1.9, 0.4, 4.8), roofMat);
-  meghaRoof.position.set(-7.5, 7.6, 0);
-  group.add(frontN, frontS, galleryTop, meghadambari, meghaRoof);
+  // Ornate protruding Meghadambari carved teakwood balcony overlooking West road!
+  const meghadambari = new THREE.Mesh(new THREE.BoxGeometry(1.6, 2.0, 4.6), teakMat);
+  meghadambari.position.set(-7.55, 6.4, 0);
+  const meghaRoof = new THREE.Mesh(new THREE.ConeGeometry(3.4, 1.4, 4), roofMat);
+  meghaRoof.rotation.y = Math.PI / 4;
+  meghaRoof.scale.set(0.68, 1, 1.25);
+  meghaRoof.position.set(-7.55, 8.0, 0);
+  const meghaCornice = new THREE.Mesh(new THREE.BoxGeometry(1.9, 0.24, 4.9), teakMat);
+  meghaCornice.position.set(-7.55, 7.38, 0);
+  group.add(frontN, frontS, galleryTop, meghadambari, meghaRoof, meghaCornice);
+
+  // Carved cypress timber brackets & hanging brass lamps flanking Meghadambari
+  for (const bz of [-1.8, -0.6, 0.6, 1.8]) {
+    const bracket = new THREE.Mesh(new THREE.BoxGeometry(0.95, 0.72, 0.18), teakMat);
+    bracket.position.set(-7.1, 5.15, bz);
+    group.add(bracket);
+  }
+  for (const lz of [-2.0, 2.0]) {
+    const lamp = new THREE.Mesh(new THREE.SphereGeometry(0.16, 8, 8), lanternMat);
+    lamp.position.set(-8.15, 5.1, lz);
+    group.add(lamp);
+  }
+
+  // Timber balcony stringcourse running across front wings
+  for (const sz of [-4.1, 4.1]) {
+    const rail = new THREE.Mesh(new THREE.BoxGeometry(0.35, 0.22, 3.6), teakMat);
+    rail.position.set(-7.1, 4.1, sz);
+    group.add(rail);
+  }
 
   const wallN = new THREE.Mesh(new THREE.BoxGeometry(14.0, 6.8, 1.8), plasterMat);
   wallN.position.set(0, 3.4, -5.1);
@@ -3201,18 +3904,41 @@ export function createCricketMaidan(textures: ProceduralTextureSet): THREE.Group
     emissiveIntensity: 1.5,
   });
 
-  // Oval lush cricket outfield + center 22-yard pitch + white crease lines
+  // Oval lush cricket outfield + white boundary ring + 22-yard pitch + wooden stumps
   const field = new THREE.Mesh(new THREE.CylinderGeometry(20.5, 20.5, 0.14, 32), turfMat);
   field.scale.set(1.02, 1, 0.9);
   field.position.y = 0.07;
   field.receiveShadow = true;
+  const boundaryRope = new THREE.Mesh(
+    new THREE.TorusGeometry(19.2, 0.16, 6, 40),
+    new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.7 })
+  );
+  boundaryRope.rotation.x = Math.PI / 2;
+  boundaryRope.scale.set(1.02, 0.9, 1);
+  boundaryRope.position.y = 0.18;
   const pitch = new THREE.Mesh(new THREE.BoxGeometry(10.5, 0.16, 3.2), pitchMat);
   pitch.position.y = 0.09;
+  const stumpMat = new THREE.MeshStandardMaterial({ color: 0xe6c88a, roughness: 0.65 });
+  for (const px of [-4.4, 4.4]) {
+    const crease = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.14, 3.0),
+      new THREE.MeshBasicMaterial({ color: 0xffffff })
+    );
+    crease.rotation.x = -Math.PI / 2;
+    crease.position.set(px, 0.18, 0);
+    group.add(crease);
+    for (const sz of [-0.14, 0, 0.14]) {
+      const stump = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.025, 0.72, 6), stumpMat);
+      stump.position.set(px, 0.52, sz);
+      group.add(stump);
+    }
+  }
   const sightscreen = new THREE.Mesh(new THREE.BoxGeometry(3.0, 4.5, 8.0), new THREE.MeshStandardMaterial({ color: 0xf8fafc }));
   sightscreen.position.set(14.5, 2.25, 0);
-  group.add(field, pitch, sightscreen);
+  group.add(field, boundaryRope, pitch, sightscreen);
 
-  // Stands matching colliders: N (-26..-20), E (+20..+28), SW (-24..-6, +20..+26), SE (+6..+28, +20..+26)
+  // Tiered stadium stands + stepped seating rows matching colliders
+  const seatMat = new THREE.MeshStandardMaterial({ color: 0xf97316, roughness: 0.68 });
   const standSpecs: [number, number, number, number, number][] = [
     [0, -23, 48, 6.0, 6.2],
     [24, 0, 8.0, 52, 6.8],
@@ -3226,7 +3952,9 @@ export function createCricketMaidan(textures: ProceduralTextureSet): THREE.Group
     base.receiveShadow = true;
     const canopy = new THREE.Mesh(new THREE.BoxGeometry(sw + 0.8, 0.5, sd + 0.8), roofMat);
     canopy.position.set(sx, sh + 0.25, sz);
-    group.add(base, canopy);
+    const tier = new THREE.Mesh(new THREE.BoxGeometry(sw * 0.92, 1.4, sd * 0.85), seatMat);
+    tier.position.set(sx, sh * 0.52, sz);
+    group.add(base, canopy, tier);
   }
 
   // 4 Floodlight Towers at corners (±24, ±23)
@@ -3440,22 +4168,34 @@ export function createPuneAirport(textures: ProceduralTextureSet): THREE.Group {
   apron.receiveShadow = true;
   group.add(apron);
 
+  // Runway 09/27 centerline + threshold piano keys + edge beacons
   for (let i = -64; i <= 72; i += 10) {
     const dash = new THREE.Mesh(new THREE.PlaneGeometry(5.5, 0.65), stripeMat);
     dash.rotation.x = -Math.PI / 2;
     dash.position.set(i, 0.18, -16);
     group.add(dash);
   }
+  const edgeLightMat = new THREE.MeshStandardMaterial({ color: 0xfef08a, emissive: 0xfacc15, emissiveIntensity: 1.4 });
+  for (let lx = -66; lx <= 74; lx += 14) {
+    for (const lz of [-24.5, -7.5]) {
+      const beacon = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.22, 0.35, 8), edgeLightMat);
+      beacon.position.set(lx, 0.32, lz);
+      group.add(beacon);
+    }
+  }
 
-  // Terminal Concourse (world x: 156..204, z: -234..-220 -> local x: -4, z: +15)
+  // Terminal Concourse + Elevated Glass Jet-Bridge
   const terminal = new THREE.Mesh(new THREE.BoxGeometry(48, 8.8, 14), terminalMat);
   terminal.position.set(-4, 4.4, 15);
   terminal.castShadow = true;
   const termGlass = new THREE.Mesh(new THREE.BoxGeometry(46, 5.2, 14.3), glassMat);
   termGlass.position.set(-4, 4.6, 15);
-  const termRoof = new THREE.Mesh(new THREE.BoxGeometry(52, 0.8, 18), terminalMat);
+  const termRoof = new THREE.Mesh(new THREE.BoxGeometry(52, 0.9, 18), terminalMat);
   termRoof.position.set(-4, 9.2, 15);
-  group.add(terminal, termGlass, termRoof);
+  const jetBridge = new THREE.Mesh(new THREE.BoxGeometry(18, 2.2, 2.4), terminalMat);
+  jetBridge.position.set(27, 4.2, 7.5);
+  jetBridge.rotation.y = 0.25;
+  group.add(terminal, termGlass, termRoof, jetBridge);
 
   // ATC Control Tower (world x: 145, z: -229 -> local x: -39, z: +13)
   const atcShaft = new THREE.Mesh(new THREE.BoxGeometry(5.6, 20, 5.6), terminalMat);
@@ -3467,7 +4207,7 @@ export function createPuneAirport(textures: ProceduralTextureSet): THREE.Group {
   atcDish.position.set(-39, 24.0, 13);
   group.add(atcShaft, atcCab, atcDish);
 
-  // Parked Commercial Jetliner on Apron (world x: 230, z: -238 -> local x: +46, z: +4)
+  // Detailed Twin-Engine Commercial Airliner (Swept Wings, Turbofans, Window Line, Landing Gear)
   const jet = new THREE.Group();
   jet.position.set(46, 2.2, 4);
   const fuselage = new THREE.Mesh(new THREE.CylinderGeometry(1.75, 1.75, 24, 16), whitePlaneMat);
@@ -3476,12 +4216,22 @@ export function createPuneAirport(textures: ProceduralTextureSet): THREE.Group {
   const nose = new THREE.Mesh(new THREE.SphereGeometry(1.74, 16, 12), whitePlaneMat);
   nose.scale.set(2.1, 1, 1);
   nose.position.set(-12, 0, 0);
+  const cockpitGlass = new THREE.Mesh(new THREE.BoxGeometry(1.6, 0.65, 2.0), glassMat);
+  cockpitGlass.position.set(-12.8, 0.55, 0);
   const wings = new THREE.Mesh(new THREE.BoxGeometry(4.2, 0.32, 22), whitePlaneMat);
   wings.position.set(-1, -0.35, 0);
   wings.castShadow = true;
+  const hStab = new THREE.Mesh(new THREE.BoxGeometry(2.4, 0.22, 8.2), whitePlaneMat);
+  hStab.position.set(10.8, 0.4, 0);
+  for (const ez of [-5.2, 5.2]) {
+    const engine = new THREE.Mesh(new THREE.CylinderGeometry(0.68, 0.62, 2.8, 12), terminalMat);
+    engine.rotation.z = Math.PI / 2;
+    engine.position.set(-2.2, -1.0, ez);
+    jet.add(engine);
+  }
   const tailFin = new THREE.Mesh(new THREE.BoxGeometry(3.2, 4.4, 0.36), saffronTailMat);
   tailFin.position.set(10.5, 2.6, 0);
-  jet.add(fuselage, nose, wings, tailFin);
+  jet.add(fuselage, nose, cockpitGlass, wings, hStab, tailFin);
   group.add(jet);
 
   return group;
@@ -3611,5 +4361,575 @@ export function createBigFactory(textures: ProceduralTextureSet): THREE.Group {
 
   return group;
 }
+
+// ============================================================================
+// LUXURY SALOON, LUXURY SUV & INDIAN FARM TRACTOR
+// ============================================================================
+
+/** Helper for sculpted multi-spoke alloy car wheels with brake rotor & caliper */
+function createLuxuryAlloyWheel(
+  radius: number,
+  width: number,
+  rubberMat: THREE.Material,
+  alloyMat: THREE.Material,
+  caliperMat: THREE.Material
+): THREE.Mesh {
+  const wheelGeo = new THREE.CylinderGeometry(radius, radius, width, 24);
+  wheelGeo.rotateZ(Math.PI / 2);
+  const wheel = new THREE.Mesh(wheelGeo, rubberMat);
+  wheel.castShadow = true;
+
+  const rimGeo = new THREE.CylinderGeometry(radius * 0.64, radius * 0.64, width + 0.018, 18);
+  rimGeo.rotateZ(Math.PI / 2);
+  const rim = new THREE.Mesh(rimGeo, alloyMat);
+  wheel.add(rim);
+
+  const rotorGeo = new THREE.CylinderGeometry(radius * 0.46, radius * 0.46, width - 0.04, 14);
+  rotorGeo.rotateZ(Math.PI / 2);
+  wheel.add(new THREE.Mesh(rotorGeo, caliperMat));
+
+  // Crossed alloy spokes for realistic spinning read
+  for (let i = 0; i < 5; i++) {
+    const spoke = new THREE.Mesh(
+      new THREE.BoxGeometry(width + 0.028, radius * 1.18, radius * 0.14),
+      alloyMat
+    );
+    spoke.rotation.x = (i / 5) * Math.PI;
+    wheel.add(spoke);
+  }
+  return wheel;
+}
+
+/** 9. Pune Executive Luxury Sedan (Pearl Obsidian Long-Wheelbase Saloon with Sunroof & Chrome Grille) */
+export function createLuxurySedan(
+  textures: ProceduralTextureSet,
+  options?: { includeDriver?: boolean }
+): PlayerVehicleRig {
+  const group = new THREE.Group();
+  const bodyTilt = new THREE.Group();
+  group.add(bodyTilt);
+
+  const paintMat = new THREE.MeshPhysicalMaterial({
+    color: 0x162233,
+    roughness: 0.12,
+    metalness: 0.68,
+    clearcoat: 1.0,
+    clearcoatRoughness: 0.05,
+    envMapIntensity: 1.65,
+  });
+  const chromeMat = new THREE.MeshStandardMaterial({ color: 0xe8eef5, roughness: 0.12, metalness: 0.96, envMapIntensity: 1.7 });
+  const darkTrimMat = new THREE.MeshStandardMaterial({ color: 0x14171c, roughness: 0.42, metalness: 0.55 });
+  const leatherMat = new THREE.MeshStandardMaterial({ color: 0xb08968, roughness: 0.68 });
+  const rubberMat = new THREE.MeshStandardMaterial({ color: 0x16181a, roughness: 0.92 });
+  const caliperMat = new THREE.MeshStandardMaterial({ color: 0xd97706, roughness: 0.35, metalness: 0.7 });
+  const glassMat = new THREE.MeshPhysicalMaterial({
+    color: 0x7db9d8,
+    roughness: 0.08,
+    transparent: true,
+    opacity: 0.46,
+    clearcoat: 1.0,
+    depthWrite: false,
+  });
+  const headlightMat = new THREE.MeshStandardMaterial({
+    color: 0xf8fafc,
+    emissive: 0xe0f2fe,
+    emissiveIntensity: 1.25,
+    roughness: 0.12,
+  });
+  const tailLightMat = new THREE.MeshStandardMaterial({
+    color: 0x991b1b,
+    emissive: 0xef4444,
+    emissiveIntensity: 0.8,
+    roughness: 0.22,
+  });
+  const boostGlowMat = new THREE.MeshBasicMaterial({
+    color: 0x38bdf8,
+    transparent: true,
+    opacity: 0,
+    depthWrite: false,
+  });
+
+  const shadow = new THREE.Mesh(
+    new THREE.PlaneGeometry(2.8, 5.4),
+    new THREE.MeshBasicMaterial({ map: textures.contactShadow, transparent: true, depthWrite: false })
+  );
+  shadow.rotation.x = -Math.PI / 2;
+  shadow.position.y = 0.03;
+  group.add(shadow);
+
+  // Sculpted extruded luxury saloon side profile (4.7m length, fastback C-pillar, long hood)
+  const profile = new THREE.Shape();
+  profile.moveTo(-2.36, 0.26);
+  profile.lineTo(2.36, 0.26);
+  profile.lineTo(2.38, 0.72);
+  profile.lineTo(1.75, 0.84);
+  profile.lineTo(1.08, 1.38);
+  profile.lineTo(-0.48, 1.42);
+  profile.lineTo(-1.12, 0.92);
+  profile.lineTo(-2.22, 0.82);
+  profile.lineTo(-2.36, 0.56);
+  profile.closePath();
+
+  const bodyGeo = new THREE.ExtrudeGeometry(profile, {
+    depth: 1.76,
+    bevelEnabled: true,
+    bevelThickness: 0.1,
+    bevelSize: 0.08,
+    bevelSegments: 3,
+  });
+  bodyGeo.rotateY(Math.PI / 2); // +X profile length -> -Z forward (Wait: +PI/2 maps +X to -Z)
+  bodyGeo.translate(-0.88, 0, 0);
+  const hull = new THREE.Mesh(bodyGeo, paintMat);
+  hull.castShadow = true;
+  hull.receiveShadow = true;
+  bodyTilt.add(hull);
+
+  // Lower rocker skirts & chrome waist belt molding
+  const skirt = new THREE.Mesh(new THREE.BoxGeometry(1.98, 0.12, 4.68), darkTrimMat);
+  skirt.position.set(0, 0.26, 0);
+  const belt = new THREE.Mesh(new THREE.BoxGeometry(1.96, 0.04, 4.45), chromeMat);
+  belt.position.set(0, 0.84, 0);
+  // Panoramic dark glass sunroof + flush windshields
+  const sunroof = new THREE.Mesh(new THREE.BoxGeometry(1.42, 0.04, 1.3), darkTrimMat);
+  sunroof.position.set(0, 1.46, 0.24);
+  const frontGlass = new THREE.Mesh(new THREE.PlaneGeometry(1.48, 0.78), glassMat);
+  frontGlass.position.set(0, 1.14, -0.84);
+  frontGlass.rotation.x = -0.78;
+  frontGlass.rotation.y = Math.PI;
+  const rearGlass = new THREE.Mesh(new THREE.PlaneGeometry(1.44, 0.74), glassMat);
+  rearGlass.position.set(0, 1.14, 1.42);
+  rearGlass.rotation.x = -0.82;
+  bodyTilt.add(skirt, belt, sunroof, frontGlass, rearGlass);
+
+  // Beige leather seats + dashboard visible through panoramic glass
+  const seatBack = new THREE.Mesh(new THREE.BoxGeometry(1.36, 0.56, 0.22), leatherMat);
+  seatBack.position.set(0, 0.92, 0.45);
+  bodyTilt.add(seatBack);
+
+  // Vertical-slat chrome luxury grille + dual LED projector headlamps
+  const grille = new THREE.Mesh(new THREE.BoxGeometry(0.96, 0.38, 0.08), chromeMat);
+  grille.position.set(0, 0.58, -2.42);
+  const grilleCore = new THREE.Mesh(new THREE.BoxGeometry(0.86, 0.32, 0.1), darkTrimMat);
+  grilleCore.position.set(0, 0.58, -2.42);
+  bodyTilt.add(grille, grilleCore);
+  for (let gx = -0.32; gx <= 0.32; gx += 0.16) {
+    const slat = new THREE.Mesh(new THREE.BoxGeometry(0.03, 0.32, 0.11), chromeMat);
+    slat.position.set(gx, 0.58, -2.43);
+    bodyTilt.add(slat);
+  }
+  const hoodMascot = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.05, 0.11, 8), chromeMat);
+  hoodMascot.position.set(0, 0.88, -2.26);
+  bodyTilt.add(hoodMascot);
+
+  for (const sx of [-0.68, 0.68]) {
+    const hl = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.13, 0.08), headlightMat);
+    hl.position.set(sx, 0.66, -2.41);
+    const mirror = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.1, 0.14), paintMat);
+    mirror.position.set(sx * 1.46, 0.96, -0.58);
+    const ex = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.1, 0.12), chromeMat);
+    ex.position.set(sx * 0.78, 0.28, 2.41);
+    const fl = new THREE.Mesh(new THREE.ConeGeometry(0.14, 0.85, 8), boostGlowMat);
+    fl.rotation.x = Math.PI / 2;
+    fl.position.set(sx * 0.78, 0.28, 2.9);
+    bodyTilt.add(hl, mirror, ex, fl);
+  }
+
+  // Full-width crystal LED tail light bar
+  const tailBar = new THREE.Mesh(new THREE.BoxGeometry(1.66, 0.11, 0.06), tailLightMat);
+  tailBar.position.set(0, 0.74, 2.42);
+  bodyTilt.add(tailBar);
+
+  let driverRig: PlayerCharacterRig | undefined;
+  if (options?.includeDriver) {
+    driverRig = createPlayerCharacter({ height: 1.28, seated: true });
+    driverRig.group.position.set(0.32, 0.14, 0.12);
+    bodyTilt.add(driverRig.group);
+  }
+
+  const wheels: THREE.Mesh[] = [];
+  const frontFork = new THREE.Group();
+  frontFork.position.set(0, 0.36, -1.48);
+  for (const sx of [-0.92, 0.92]) {
+    const fw = createLuxuryAlloyWheel(0.36, 0.24, rubberMat, chromeMat, caliperMat);
+    fw.position.set(sx, 0, 0);
+    wheels.push(fw);
+    frontFork.add(fw);
+  }
+  group.add(frontFork);
+
+  for (const sx of [-0.92, 0.92]) {
+    const rw = createLuxuryAlloyWheel(0.36, 0.24, rubberMat, chromeMat, caliperMat);
+    rw.position.set(sx, 0.36, 1.48);
+    wheels.push(rw);
+    group.add(rw);
+  }
+
+  return { group, bodyTilt, frontFork, wheels, driverRig, headlightMat, tailLightMat, boostGlowMat };
+}
+
+/** 10. Sahyadri Executive Luxury SUV (Champagne-Pearl 4x4 with Roof Rails & Wide Fenders) */
+export function createLuxurySuv(
+  textures: ProceduralTextureSet,
+  options?: { includeDriver?: boolean }
+): PlayerVehicleRig {
+  const group = new THREE.Group();
+  const bodyTilt = new THREE.Group();
+  group.add(bodyTilt);
+
+  const champagneMat = new THREE.MeshPhysicalMaterial({
+    color: 0xd8c8ae,
+    roughness: 0.14,
+    metalness: 0.52,
+    clearcoat: 1.0,
+    clearcoatRoughness: 0.06,
+    envMapIntensity: 1.6,
+  });
+  const blackRoofMat = new THREE.MeshStandardMaterial({ color: 0x16191e, roughness: 0.28, metalness: 0.65 });
+  const claddingMat = new THREE.MeshStandardMaterial({ color: 0x1f242b, roughness: 0.72 });
+  const chromeMat = new THREE.MeshStandardMaterial({ color: 0xf1f5f9, roughness: 0.14, metalness: 0.95, envMapIntensity: 1.65 });
+  const rubberMat = new THREE.MeshStandardMaterial({ color: 0x181a1c, roughness: 0.92 });
+  const caliperMat = new THREE.MeshStandardMaterial({ color: 0xef4444, roughness: 0.35, metalness: 0.65 });
+  const glassMat = new THREE.MeshPhysicalMaterial({
+    color: 0x6ea8c7,
+    roughness: 0.1,
+    transparent: true,
+    opacity: 0.48,
+    clearcoat: 1.0,
+    depthWrite: false,
+  });
+  const headlightMat = new THREE.MeshStandardMaterial({
+    color: 0xf8fafc,
+    emissive: 0xe0f2fe,
+    emissiveIntensity: 1.25,
+    roughness: 0.12,
+  });
+  const tailLightMat = new THREE.MeshStandardMaterial({
+    color: 0x991b1b,
+    emissive: 0xef4444,
+    emissiveIntensity: 0.8,
+    roughness: 0.22,
+  });
+  const boostGlowMat = new THREE.MeshBasicMaterial({
+    color: 0xf59e0b,
+    transparent: true,
+    opacity: 0,
+    depthWrite: false,
+  });
+
+  const shadow = new THREE.Mesh(
+    new THREE.PlaneGeometry(3.0, 5.5),
+    new THREE.MeshBasicMaterial({ map: textures.contactShadow, transparent: true, depthWrite: false })
+  );
+  shadow.rotation.x = -Math.PI / 2;
+  shadow.position.y = 0.03;
+  group.add(shadow);
+
+  // Muscular extruded SUV body shell
+  const suvShape = new THREE.Shape();
+  suvShape.moveTo(-2.36, 0.36);
+  suvShape.lineTo(2.36, 0.36);
+  suvShape.lineTo(2.36, 1.02);
+  suvShape.lineTo(1.94, 1.72);
+  suvShape.lineTo(-0.46, 1.74);
+  suvShape.lineTo(-1.12, 1.16);
+  suvShape.lineTo(-2.30, 1.04);
+  suvShape.lineTo(-2.38, 0.54);
+  suvShape.closePath();
+
+  const suvGeo = new THREE.ExtrudeGeometry(suvShape, {
+    depth: 1.88,
+    bevelEnabled: true,
+    bevelThickness: 0.1,
+    bevelSize: 0.08,
+    bevelSegments: 2,
+  });
+  suvGeo.rotateY(-Math.PI / 2);
+  suvGeo.translate(0.94, 0, 0);
+  const hull = new THREE.Mesh(suvGeo, champagneMat);
+  hull.castShadow = true;
+  hull.receiveShadow = true;
+  bodyTilt.add(hull);
+
+  // Contrast black floating roof, satin chrome roof rails & rugged wheel arch cladding
+  const roof = new THREE.Mesh(new THREE.BoxGeometry(1.86, 0.12, 2.52), blackRoofMat);
+  roof.position.set(0, 1.78, 0.72);
+  bodyTilt.add(roof);
+  for (const rx of [-0.78, 0.78]) {
+    const rail = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.1, 2.25), chromeMat);
+    rail.position.set(rx, 1.88, 0.72);
+    const stepBoard = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.08, 2.15), claddingMat);
+    stepBoard.position.set(rx * 1.32, 0.34, 0.0);
+    bodyTilt.add(rail, stepBoard);
+  }
+
+  // Wraparound SUV glazing
+  const windshield = new THREE.Mesh(new THREE.PlaneGeometry(1.66, 0.76), glassMat);
+  windshield.position.set(0, 1.44, -0.78);
+  windshield.rotation.x = -0.62;
+  windshield.rotation.y = Math.PI;
+  const sideGlassL = new THREE.Mesh(new THREE.PlaneGeometry(2.15, 0.56), glassMat);
+  sideGlassL.position.set(-1.02, 1.42, 0.65);
+  sideGlassL.rotation.y = -Math.PI / 2;
+  const sideGlassR = new THREE.Mesh(new THREE.PlaneGeometry(2.15, 0.56), glassMat);
+  sideGlassR.position.set(1.02, 1.42, 0.65);
+  sideGlassR.rotation.y = Math.PI / 2;
+  const rearGlass = new THREE.Mesh(
+    new THREE.PlaneGeometry(1.64, 0.58),
+    new THREE.MeshPhysicalMaterial({ color: 0x16222c, roughness: 0.12, metalness: 0.65, clearcoat: 1.0 })
+  );
+  rearGlass.position.set(0, 1.40, 2.24);
+  rearGlass.rotation.x = -0.54;
+  const rearSpoiler = new THREE.Mesh(new THREE.BoxGeometry(1.78, 0.1, 0.28), blackRoofMat);
+  rearSpoiler.position.set(0, 1.80, 2.02);
+  const rearWiper = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.04, 0.04), blackRoofMat);
+  rearWiper.position.set(0.16, 1.24, 2.34);
+  rearWiper.rotation.z = 0.2;
+  const rearTrim = new THREE.Mesh(new THREE.BoxGeometry(1.42, 0.08, 0.06), chromeMat);
+  rearTrim.position.set(0, 1.01, 2.45);
+  const rearPlate = new THREE.Mesh(
+    new THREE.PlaneGeometry(0.56, 0.16),
+    new THREE.MeshStandardMaterial({ color: 0xfef9c3, roughness: 0.5 })
+  );
+  rearPlate.position.set(0, 0.82, 2.46);
+  const rearSkid = new THREE.Mesh(new THREE.BoxGeometry(1.48, 0.16, 0.12), chromeMat);
+  rearSkid.position.set(0, 0.42, 2.43);
+  bodyTilt.add(
+    windshield,
+    sideGlassL,
+    sideGlassR,
+    rearGlass,
+    rearSpoiler,
+    rearWiper,
+    rearTrim,
+    rearPlate,
+    rearSkid
+  );
+
+  // Bold 7-slot chrome SUV grille & bash skid plate
+  const grille = new THREE.Mesh(new THREE.BoxGeometry(1.12, 0.44, 0.09), chromeMat);
+  grille.position.set(0, 0.82, -2.42);
+  const skid = new THREE.Mesh(new THREE.BoxGeometry(1.5, 0.18, 0.24), chromeMat);
+  skid.position.set(0, 0.36, -2.35);
+  bodyTilt.add(grille, skid);
+  for (let gx = -0.4; gx <= 0.4; gx += 0.2) {
+    const slot = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.34, 0.12), blackRoofMat);
+    slot.position.set(gx, 0.82, -2.43);
+    bodyTilt.add(slot);
+  }
+
+  for (const sx of [-0.74, 0.74]) {
+    const hl = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.16, 0.08), headlightMat);
+    hl.position.set(sx, 0.86, -2.41);
+    const tl = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.16, 0.08), tailLightMat);
+    tl.position.set(sx, 0.94, 2.41);
+    const ex = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.11, 0.14), chromeMat);
+    ex.position.set(sx * 0.78, 0.34, 2.42);
+    const fl = new THREE.Mesh(new THREE.ConeGeometry(0.16, 0.9, 8), boostGlowMat);
+    fl.rotation.x = Math.PI / 2;
+    fl.position.set(sx * 0.78, 0.34, 2.94);
+    bodyTilt.add(hl, tl, ex, fl);
+  }
+
+  let driverRig: PlayerCharacterRig | undefined;
+  if (options?.includeDriver) {
+    driverRig = createPlayerCharacter({ height: 1.36, seated: true });
+    driverRig.group.position.set(0.35, 0.36, 0.06);
+    bodyTilt.add(driverRig.group);
+  }
+
+  const wheels: THREE.Mesh[] = [];
+  const frontFork = new THREE.Group();
+  frontFork.position.set(0, 0.42, -1.52);
+  for (const sx of [-0.96, 0.96]) {
+    const fw = createLuxuryAlloyWheel(0.42, 0.28, rubberMat, chromeMat, caliperMat);
+    fw.position.set(sx, 0, 0);
+    wheels.push(fw);
+    frontFork.add(fw);
+  }
+  group.add(frontFork);
+
+  for (const sx of [-0.96, 0.96]) {
+    const rw = createLuxuryAlloyWheel(0.42, 0.28, rubberMat, chromeMat, caliperMat);
+    rw.position.set(sx, 0.42, 1.52);
+    wheels.push(rw);
+    group.add(rw);
+  }
+
+  return { group, bodyTilt, frontFork, wheels, driverRig, headlightMat, tailLightMat, boostGlowMat };
+}
+
+/** 11. Deccan Swaraj Indian Agricultural Tractor (Deep-Lugged Huge Rear Wheels & Vertical Exhaust) */
+export function createTractor(
+  textures: ProceduralTextureSet,
+  options?: { includeDriver?: boolean }
+): PlayerVehicleRig {
+  const group = new THREE.Group();
+  const bodyTilt = new THREE.Group();
+  group.add(bodyTilt);
+
+  const redHoodMat = new THREE.MeshPhysicalMaterial({
+    color: 0xdc2626,
+    roughness: 0.24,
+    metalness: 0.32,
+    clearcoat: 0.75,
+  });
+  const castIronMat = new THREE.MeshStandardMaterial({ color: 0x26292e, roughness: 0.65, metalness: 0.7 });
+  const creamRimMat = new THREE.MeshStandardMaterial({ color: 0xfef3c7, roughness: 0.42, metalness: 0.25 });
+  const chromeMat = new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.16, metalness: 0.92, envMapIntensity: 1.5 });
+  const rubberMat = new THREE.MeshStandardMaterial({ color: 0x18191b, roughness: 0.94 });
+  const leatherMat = new THREE.MeshStandardMaterial({ color: 0x4b2e1b, roughness: 0.85 });
+  const headlightMat = new THREE.MeshStandardMaterial({
+    color: 0xfffbeb,
+    emissive: 0xfef08a,
+    emissiveIntensity: 1.15,
+    roughness: 0.15,
+  });
+  const tailLightMat = new THREE.MeshStandardMaterial({
+    color: 0x991b1b,
+    emissive: 0xef4444,
+    emissiveIntensity: 0.7,
+    roughness: 0.28,
+  });
+  const boostGlowMat = new THREE.MeshBasicMaterial({
+    color: 0xf97316,
+    transparent: true,
+    opacity: 0,
+    depthWrite: false,
+  });
+
+  const shadow = new THREE.Mesh(
+    new THREE.PlaneGeometry(2.6, 4.1),
+    new THREE.MeshBasicMaterial({ map: textures.contactShadow, transparent: true, depthWrite: false })
+  );
+  shadow.rotation.x = -Math.PI / 2;
+  shadow.position.y = 0.03;
+  group.add(shadow);
+
+  // Heavy cast-iron backbone transmission & front axle bolster
+  const chassis = new THREE.Mesh(new THREE.BoxGeometry(0.68, 0.56, 2.75), castIronMat);
+  chassis.position.set(0, 0.68, 0.08);
+  chassis.castShadow = true;
+  const frontAxleBeam = new THREE.Mesh(new THREE.BoxGeometry(1.52, 0.14, 0.22), castIronMat);
+  frontAxleBeam.position.set(0, 0.38, -1.16);
+  const footRestL = new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.08, 0.82), castIronMat);
+  footRestL.position.set(-0.46, 0.64, 0.45);
+  const footRestR = new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.08, 0.82), castIronMat);
+  footRestR.position.set(0.46, 0.64, 0.45);
+  bodyTilt.add(chassis, frontAxleBeam, footRestL, footRestR);
+
+  // Classic curved crimson tractor engine bonnet + cream side emblem strip + front grille
+  const bonnet = new THREE.Mesh(new THREE.BoxGeometry(0.76, 0.68, 1.56), redHoodMat);
+  bonnet.position.set(0, 1.24, -0.58);
+  bonnet.castShadow = true;
+  const bonnetTop = new THREE.Mesh(new THREE.CylinderGeometry(0.38, 0.38, 1.56, 12), redHoodMat);
+  bonnetTop.rotation.x = Math.PI / 2;
+  bonnetTop.scale.set(1.0, 1.0, 0.32);
+  bonnetTop.position.set(0, 1.58, -0.58);
+  const stripe = new THREE.Mesh(new THREE.BoxGeometry(0.8, 0.12, 1.48), creamRimMat);
+  stripe.position.set(0, 1.28, -0.58);
+  const frontMesh = new THREE.Mesh(new THREE.BoxGeometry(0.68, 0.56, 0.08), castIronMat);
+  frontMesh.position.set(0, 1.2, -1.36);
+  const bullBar = new THREE.Mesh(new THREE.BoxGeometry(1.05, 0.36, 0.12), castIronMat);
+  bullBar.position.set(0, 0.68, -1.44);
+  bodyTilt.add(bonnet, bonnetTop, stripe, frontMesh, bullBar);
+
+  // Tall vertical chrome diesel exhaust stack + rain flapper & canister
+  const muffler = new THREE.Mesh(new THREE.CylinderGeometry(0.085, 0.085, 0.56, 10), castIronMat);
+  muffler.position.set(0.28, 1.84, -0.78);
+  const stackPipe = new THREE.Mesh(new THREE.CylinderGeometry(0.042, 0.048, 0.62, 10), chromeMat);
+  stackPipe.position.set(0.28, 2.34, -0.78);
+  const airFilter = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.09, 0.36, 10), castIronMat);
+  airFilter.position.set(-0.28, 1.72, -0.92);
+  bodyTilt.add(muffler, stackPipe, airFilter);
+
+  // Twin side round lamps + curved rear mudguard fenders + tail lamps + ROPS rollbar
+  for (const sx of [-0.52, 0.52]) {
+    const lampPod = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.1, 0.16, 12), castIronMat);
+    lampPod.rotation.x = Math.PI / 2;
+    lampPod.position.set(sx, 1.18, -1.24);
+    const lens = new THREE.Mesh(new THREE.CircleGeometry(0.095, 12), headlightMat);
+    lens.rotation.y = Math.PI;
+    lens.position.set(sx, 1.18, -1.33);
+
+    const fender = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.12, 1.24), redHoodMat);
+    fender.position.set(sx * 1.44, 1.44, 0.92);
+    fender.castShadow = true;
+    const fenderRear = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.52, 0.12), redHoodMat);
+    fenderRear.position.set(sx * 1.44, 1.18, 1.48);
+    const tl = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.12, 0.06), tailLightMat);
+    tl.position.set(sx * 1.44, 1.26, 1.56);
+    bodyTilt.add(lampPod, lens, fender, fenderRear, tl);
+  }
+
+  // Dashboard console + angled large tractor steering wheel + driver spring seat + rear hitch bar
+  const dash = new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.42, 0.28), castIronMat);
+  dash.position.set(0, 1.32, 0.22);
+  const steerCol = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.045, 0.52, 8), castIronMat);
+  steerCol.position.set(0, 1.56, 0.36);
+  steerCol.rotation.x = -0.58;
+  const steerRim = new THREE.Mesh(new THREE.TorusGeometry(0.22, 0.028, 8, 18), castIronMat);
+  steerRim.position.set(0, 1.76, 0.48);
+  steerRim.rotation.x = Math.PI / 2 - 0.58;
+  const seatPan = new THREE.Mesh(new THREE.BoxGeometry(0.52, 0.12, 0.48), leatherMat);
+  seatPan.position.set(0, 1.32, 0.98);
+  const seatBack = new THREE.Mesh(new THREE.BoxGeometry(0.48, 0.42, 0.1), leatherMat);
+  seatBack.position.set(0, 1.52, 1.2);
+  const hitch = new THREE.Mesh(new THREE.BoxGeometry(0.68, 0.14, 0.42), castIronMat);
+  hitch.position.set(0, 0.52, 1.52);
+  const boostFlame = new THREE.Mesh(new THREE.ConeGeometry(0.18, 0.7, 8), boostGlowMat);
+  boostFlame.position.set(0.28, 2.86, -0.78);
+  bodyTilt.add(dash, steerCol, steerRim, seatPan, seatBack, hitch, boostFlame);
+
+  let driverRig: PlayerCharacterRig | undefined;
+  if (options?.includeDriver) {
+    driverRig = createPlayerCharacter({ height: 1.56, seated: true });
+    driverRig.group.position.set(0, 0.74, 0.92);
+    bodyTilt.add(driverRig.group);
+  }
+
+  // Front steering tires + massive lugged rear agricultural tires!
+  const wheels: THREE.Mesh[] = [];
+  const frontTireGeo = new THREE.CylinderGeometry(0.34, 0.34, 0.2, 18);
+  frontTireGeo.rotateZ(Math.PI / 2);
+  const frontRimGeo = new THREE.CylinderGeometry(0.2, 0.2, 0.22, 12);
+  frontRimGeo.rotateZ(Math.PI / 2);
+
+  const frontFork = new THREE.Group();
+  frontFork.position.set(0, 0.34, -1.16);
+  for (const sx of [-0.74, 0.74]) {
+    const fw = new THREE.Mesh(frontTireGeo, rubberMat);
+    fw.castShadow = true;
+    fw.add(new THREE.Mesh(frontRimGeo, creamRimMat));
+    fw.position.set(sx, 0, 0);
+    wheels.push(fw);
+    frontFork.add(fw);
+  }
+  group.add(frontFork);
+
+  const rearTireGeo = new THREE.CylinderGeometry(0.68, 0.68, 0.4, 24);
+  rearTireGeo.rotateZ(Math.PI / 2);
+  const rearRimGeo = new THREE.CylinderGeometry(0.38, 0.38, 0.42, 16);
+  rearRimGeo.rotateZ(Math.PI / 2);
+  const lugGeo = new THREE.BoxGeometry(0.36, 0.09, 0.14);
+
+  for (const sx of [-0.76, 0.76]) {
+    const rw = new THREE.Mesh(rearTireGeo, rubberMat);
+    rw.castShadow = true;
+    rw.add(new THREE.Mesh(rearRimGeo, creamRimMat));
+    for (let i = 0; i < 12; i++) {
+      const a = (i / 12) * Math.PI * 2;
+      const lug = new THREE.Mesh(lugGeo, rubberMat);
+      lug.position.set(0, Math.cos(a) * 0.69, Math.sin(a) * 0.69);
+      lug.rotation.x = a;
+      rw.add(lug);
+    }
+    rw.position.set(sx, 0.68, 0.94);
+    wheels.push(rw);
+    group.add(rw);
+  }
+
+  return { group, bodyTilt, frontFork, wheels, driverRig, headlightMat, tailLightMat, boostGlowMat };
+}
+
 
 
